@@ -3,8 +3,12 @@
 #
 # Parameter tuning (sweep_2) for energy-based preference finetuning on the GMM, from the DISTILLED
 # base policy, with the LANGEVIN IRED sampler.
-# 72 runs = seed(0,1,2) x offline_steps(250,500,1000) x timestep_support(all|ddim)
-#                       x finetune_loss_weight(5, 1, 0.5, 0.1).
+# 90 runs = seed(0,1,2) x offline_steps(250,500,1000) x timestep_support(all|ddim)
+#                       x finetune_loss_weight(5, 1, 0.5, 0.1, 0).
+#
+# Weight 0 is a CONTROL arm: preference term off, same loop/eval/normalizer, so it reports the base
+# policy's win_rate and loss_mse here -- the baseline every other cell must be read against, and the
+# only honest comparison for the October gmm-final-seeded numbers (which used the MAGNITUDE base).
 #
 # WHY: sweep_1's carried-forward cell was lr 1e-3 / bs 64 / FiLM false / 1000 steps / weight 5, and
 # every distilled GMM run since has sat at weights 5/10/20 -- the top of the range sweep_1 explored.
@@ -22,11 +26,11 @@
 #       --config configs/policy/gmm_param_tuning/energy_ebm_pref_only/sweep_2.yaml \
 #       --out_dir configs/policy/gmm_param_tuning/energy_ebm_pref_only/sweep_2/
 #
-# STEP 2 -- inspect that dir (expect 72 run_*.yaml) and confirm the distilled checkpoint is there:
+# STEP 2 -- inspect that dir (expect 90 run_*.yaml) and confirm the distilled checkpoint is there:
 #   ls data/gmm/general/distill/2026.11.25/gmm_2026.11.25.20.00.02_gmm_distill_product_dp/checkpoints/last/pretrained_model
 #
 # STEP 3 -- submit. This config sets no training.num_workers, so it takes the default 3 -> NTPP 4.
-#   LLsub ./scripts/supercloud_scripts/pt_distilled_gmm.sh [1,4,5] -g volta:2   # 4 procs, 18 runs each
+#   LLsub ./scripts/supercloud_scripts/pt_distilled_gmm.sh [1,4,5] -g volta:2   # 4 procs, ~23 runs each
 # NPPN=4 packs two runs per GPU: the model is horizon 1 and will not saturate a V100. If nvidia-smi
 # shows either GPU above half its memory or near 100% util, drop to [1,2,5].
 #

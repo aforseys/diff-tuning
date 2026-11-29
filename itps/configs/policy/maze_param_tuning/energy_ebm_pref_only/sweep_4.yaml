@@ -4,7 +4,7 @@
 #   python scripts/generate_configs.py \
 #       --config configs/policy/maze_param_tuning/energy_ebm_pref_only/sweep_4.yaml \
 #       --out_dir configs/policy/maze_param_tuning/energy_ebm_pref_only/sweep_4/
-# 3 offline_steps x 4 finetune_loss_weight x 2 timestep_support x 3 seeds = 72 runs. sweep_2/3 used
+# 3 offline_steps x 5 finetune_loss_weight (one of them 0) x 2 timestep_support x 3 seeds = 90 runs. sweep_2/3 used
 # a single seed; 3 here because the seeded passes showed enough spread that one seed could pick the
 # wrong cell, and 24 cells is cheap enough to afford it.
 #
@@ -18,6 +18,11 @@
 #
 # lr 1e-5, batch_size 32 and train_only_FiLM false are FIXED at sweep_2's best cell; only the two
 # axes that control total preference pressure move.
+##
+# WEIGHT 0 is a CONTROL arm, not a candidate: the preference term is off, so it runs the identical
+# loop, eval and normalizer with only the denoising anchor. It is what every other cell has to be
+# read against -- it gives the base policy's collision_rate and win_rate under this exact eval, so
+# "the metric will not go below X" can be separated from "X is just where the base policy sits".
 #
 # READING IT: the two axes shrink the same thing, so they bracket a window. Too much pressure ->
 # loss_mse climbs (what we keep seeing); too little -> win_rate_energy never moves and nothing was
@@ -34,7 +39,7 @@ sweep:
     offline_steps: [100, 250, 500]
   policy:
     timestep_support: [all, ddim]
-    finetune_loss_weight: [0.5, 0.25, 0.1, 0.05]
+    finetune_loss_weight: [0.5, 0.25, 0.1, 0.05, 0]
 
 seed: 0  # overridden by the sweep
 dataset_repo_id: maze2d

@@ -4,7 +4,7 @@
 #   python scripts/generate_configs.py \
 #       --config configs/policy/gmm_param_tuning/energy_ebm_pref_only/sweep_2.yaml \
 #       --out_dir configs/policy/gmm_param_tuning/energy_ebm_pref_only/sweep_2/
-# 3 offline_steps x 4 finetune_loss_weight x 2 timestep_support x 3 seeds = 72 runs. sweep_1 used a
+# 3 offline_steps x 5 finetune_loss_weight (one of them 0) x 2 timestep_support x 3 seeds = 90 runs. sweep_1 used a
 # single seed; 3 here because the seeded passes showed enough spread that one seed could pick the
 # wrong cell, and 24 cells is cheap enough to afford it.
 #
@@ -23,6 +23,11 @@
 #
 # eval_freq is 50, not sweep_1's 100: it must divide every offline_steps (eval fires on
 # (step+1) % eval_freq), and 250 is not a multiple of 100.
+##
+# WEIGHT 0 is a CONTROL arm, not a candidate: the preference term is off, so it runs the identical
+# loop, eval and normalizer with only the denoising anchor. It is what every other cell has to be
+# read against -- it gives the base policy's collision_rate and win_rate under this exact eval, so
+# "the metric will not go below X" can be separated from "X is just where the base policy sits".
 #
 # READING IT: both axes shrink total preference pressure, so they bracket a window. Too much ->
 # train/loss_mse climbs and the policy degrades on the pretraining distribution; too little ->
@@ -35,7 +40,7 @@ sweep:
     offline_steps: [250, 500, 1000]
   policy:
     timestep_support: [all, ddim]
-    finetune_loss_weight: [5, 1, 0.5, 0.1]
+    finetune_loss_weight: [5, 1, 0.5, 0.1, 0]
 
 seed: 0  # overridden by the sweep
 dataset_repo_id: gmm

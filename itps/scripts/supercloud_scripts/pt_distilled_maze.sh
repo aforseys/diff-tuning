@@ -3,8 +3,13 @@
 #
 # Parameter tuning (sweep_4) for energy-landscape preference finetuning on the LARGE maze, from the
 # DISTILLED base policy.
-# 72 runs = seed(0,1,2) x offline_steps(100,250,500) x timestep_support(all|ddim)
-#                       x finetune_loss_weight(0.5, 0.25, 0.1, 0.05).
+# 90 runs = seed(0,1,2) x offline_steps(100,250,500) x timestep_support(all|ddim)
+#                       x finetune_loss_weight(0.5, 0.25, 0.1, 0.05, 0).
+#
+# Weight 0 is a CONTROL arm: preference term off, same loop/eval/normalizer, so it reports what the
+# BASE policy does here. collision_rate in particular has no reason to move under goal_steer
+# preferences, and at num_inference_steps 10 the sampler sets its own floor -- the control says
+# whether a stuck value is degradation or just the base.
 #
 # WHY a fourth sweep: the distilled passes at weights 2/5/10 and then 1/0.5 all drove train/loss_mse
 # up while loss_energy_finetune fell -- the contrastive term overwhelms the denoising anchor. The old
@@ -18,19 +23,19 @@
 #       --config configs/policy/maze_param_tuning/energy_ebm_pref_only/sweep_4.yaml \
 #       --out_dir configs/policy/maze_param_tuning/energy_ebm_pref_only/sweep_4/
 #
-# STEP 2 -- inspect that dir (expect 72 run_*.yaml) and confirm the distilled checkpoint is there:
+# STEP 2 -- inspect that dir (expect 90 run_*.yaml) and confirm the distilled checkpoint is there:
 #   ls data/maze2d_dp/large/general/distill/2026.11.25/20.00.02_maze2d_large_distill_product_dp/checkpoints/last/pretrained_model
 #
 # STEP 3 -- submit. NTPP only needs 1 main + cfg.training.num_workers (4 here): the PREF loader runs
 # at num_workers=0 since its windows are preloaded, so a pref-only finetune costs 1 + n threads, NOT
 # the 1 + 2n a DEMO finetune costs.
-#   LLsub ./scripts/supercloud_scripts/pt_distilled_maze.sh [2,2,5] -g volta:2   # 4 procs, 18 runs each
+#   LLsub ./scripts/supercloud_scripts/pt_distilled_maze.sh [2,2,5] -g volta:2   # 4 procs, ~23 runs each
 # NPPN=2 = one run per GPU. The EBM needs create_graph=True for the energy gradient, so its memory
 # footprint is higher than a plain DP's -- check nvidia-smi and go to [2,4,5] if there is headroom.
 # Runs are 100-500 steps, but eval_freq 50 means 2-10 evals each at n_samples 32 over 2 obs splits
 # with methods ['ired','ddim'], so EVAL dominates the wall time and the short arms are not 5x faster
 # than the long ones -- roughly 2/5/10 evals, i.e. about half the previous sweep's cost per run on
-# average, for 72 runs instead of 40.
+# average, for 90 runs instead of 40.
 #
 # save_freq is ${training.offline_steps}, so each arm writes exactly one checkpoint, at its own end.
 

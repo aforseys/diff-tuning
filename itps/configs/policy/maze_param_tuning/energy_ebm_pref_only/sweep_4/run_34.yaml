@@ -19,7 +19,7 @@ hydra:
 device: cuda
 training:
   train_only_FiLM: false
-  offline_steps: 250
+  offline_steps: 100
   online_steps: 0
   eval_freq: 50
   save_freq: ${training.offline_steps}
@@ -121,7 +121,7 @@ policy:
   supervise_energy_landscape: false
   energy_landscape_loss_weight: 0.0
   finetune_energy_landscape: true
-  finetune_loss_weight: 0.1
+  finetune_loss_weight: 0
   finetune_demos: false
   demo_finetune_loss_weight: 0.0
   finetune_dpo: false

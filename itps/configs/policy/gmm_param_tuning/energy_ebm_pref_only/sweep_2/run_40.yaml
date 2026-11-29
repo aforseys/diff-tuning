@@ -20,7 +20,7 @@ hydra:
 device: cuda
 training:
   train_only_FiLM: false
-  offline_steps: 1000
+  offline_steps: 500
   online_steps: 0
   eval_freq: 50
   save_freq: ${training.offline_steps}
