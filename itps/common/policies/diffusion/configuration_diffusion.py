@@ -194,6 +194,14 @@ class DiffusionConfig:
     # teacher_rollout is unaffected: its timesteps come from the sampler grid by construction.
     timestep_support: str = "all"
 
+    # Which denoising term anchors a preference-finetuning run (EBMDiffusionModel._energy_preference_loss).
+    # "denoising" is the ordinary loss on the batch's own trajectories -- q(x_t|x_0), the on-manifold tube.
+    # "distill" instead regresses eps_hat onto a frozen teacher's eps at the points config.distill_sampler
+    # selects, i.e. the term distillation itself used. A distilled student is NOT a fixed point of the
+    # on-manifold loss, so anchoring with "denoising" walks it back off the distilled solution; "distill"
+    # anchors it to the field it was distilled to. Requires cfg.teacher_policy_path.
+    finetune_anchor: str = "denoising"
+
     # Distillation from a frozen teacher (cfg.teacher_policy_path). Defaults reproduce ordinary
     # training exactly, so every existing config is unaffected.
     #   distill_sampler         where x_t comes from: noised demo windows, or states the teacher's
@@ -285,6 +293,11 @@ class DiffusionConfig:
             raise ValueError(
                 f"`timestep_support` must be one of {supported_supports}. "
                 f"Got {self.timestep_support}."
+            )
+        supported_anchors = ["denoising", "distill"]
+        if self.finetune_anchor not in supported_anchors:
+            raise ValueError(
+                f"`finetune_anchor` must be one of {supported_anchors}. Got {self.finetune_anchor}."
             )
         # "true_noise" is the noise that produced x_t, so it only exists where we did the noising.
         if self.distill_target == "true_noise" and self.distill_sampler != "demo_noise":

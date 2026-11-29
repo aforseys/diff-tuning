@@ -1075,17 +1075,23 @@ class EBMDiffusionModel(DiffusionModel):
     # ========= training  ============
     def _finetune_loss(self, batch: dict[str, Tensor], tune_batch: dict, timesteps: Tensor, ref_model: DiffusionPolicy | None = None):
         if self.config.finetune_energy_landscape:
-            return self._energy_preference_loss(batch, tune_batch, timesteps)
+            return self._energy_preference_loss(batch, tune_batch, timesteps, ref_model=ref_model)
         if self.config.finetune_dpo or self.config.finetune_dpo_forward_kl:
             assert not self.config.supervise_energy_landscape, "DPO does not assume access to energy landscape"
         if self.config.finetune_demos:
             assert not self.config.supervise_energy_landscape, "Demonstration finetuning does not assume access to energy landscape"
         return super()._finetune_loss(batch, tune_batch, timesteps, ref_model)
 
-    def _energy_preference_loss(self, batch: dict[str, Tensor], tune_batch: dict, timesteps: Tensor):
+    def _energy_preference_loss(self, batch: dict[str, Tensor], tune_batch: dict, timesteps: Tensor,
+                                ref_model: DiffusionPolicy | None = None):
         """
-        Preference fine-tuning on the energy landscape: denoising loss on `batch` plus a contrastive loss
+        Preference fine-tuning on the energy landscape: an anchor term on `batch` plus a contrastive loss
         pushing each preferred trajectory's energy below its dispreferred pair's.
+
+        config.finetune_anchor picks the anchor. "denoising" is the ordinary loss on the batch's own
+        trajectories -- the on-manifold tube q(x_t|x_0). "distill" regresses onto a frozen teacher's eps
+        at config.distill_sampler's points instead. Both take their CONDITIONING from `batch`, so the two
+        anchors cover the same observations and differ only in where the query points sit.
         """
         assert "pref" in tune_batch, "Tuning batch must contain pairwise preferences"
         pos_batch, neg_batch = tune_batch["pref"]
@@ -1097,8 +1103,15 @@ class EBMDiffusionModel(DiffusionModel):
         assert pos_batch["action"].device == trajectory.device
 
         w = self._timestep_weight(timesteps)
-        eps = torch.randn(trajectory.shape, device=trajectory.device)
-        loss_mse = w * self._compute_denoising_sq_error(batch, timesteps, eps, mask=self._padding_mask(batch))
+        if self.config.finetune_anchor == "distill":
+            # _distillation_points asserts ref_model is not None, so a missing teacher fails loudly here.
+            x_t, t_anchor, target, mask = self._distillation_points(batch, timesteps, ref_model)
+            loss_mse = self._timestep_weight(t_anchor) * self._compute_denoising_sq_error(
+                batch, t_anchor, None, mask=mask, noisy_trajectory=x_t, target=target
+            )
+        else:
+            eps = torch.randn(trajectory.shape, device=trajectory.device)
+            loss_mse = w * self._compute_denoising_sq_error(batch, timesteps, eps, mask=self._padding_mask(batch))
 
         # Draw the positive and negative noise INDEPENDENTLY, matching the DPO loss
         # so both methods are compared under the same noise protocol. Timesteps stay
