@@ -5,10 +5,17 @@ Is preference finetuning applying a near-constant SHIFT to the field, aimed away
 Computes d = eps_hat_finetuned - eps_hat_base at fixed query points -- one policy's own DDIM
 rollout states, all `num_inference_steps` of them -- and decomposes d per observation.
 
---query-path picks whose states those are, and it matters. At the first step the state is pure
-randn, so both policies genuinely visit it and the comparison is on-distribution for both. Below
-that the two chains diverge, so the base's path probes the finetuned field where the finetuned
-policy may never go. Run `both` to see whether the difference is worse where it actually samples.
+Two flags pick the query states, and both matter:
+
+  --query-path  whose chain to follow. At the first step the state is pure randn, so both policies
+                genuinely visit it and that row is on-distribution either way. Below it the chains
+                diverge, so the base's path probes the finetuned field where it may never go.
+  --sampler     which chain. `ddim` is conditional_sample. `ired` is opt_energy with the base
+                config's eval.opt_params -- a DIFFERENT state sequence, not a variant of the same
+                one: it reprojects to a clamped x0 estimate at every timestep and rescales between
+                them, with no DDIM step and no re-noising, so below t = T its states sit at the
+                sqrt(abar_t) scale rather than the sqrt(abar) x0 + sqrt(1-abar) eps of a real x_t.
+                Match this to the metric you are reading off wandb.
 
 The decomposition:
 
@@ -97,6 +104,10 @@ def main():
     p.add_argument("--n-samples", type=int, default=16, help="rollouts per observation")
     p.add_argument("--query-path", default="base", choices=["base", "finetuned", "both"],
                    help="whose rollout states to measure d at; see the module docstring")
+    p.add_argument("--sampler", default="auto", choices=["auto", "ddim", "ired"],
+                   help="which chain generates the query states AND the plotted trajectories. "
+                        "auto = ired whenever the policy supports it, since that is what the maze "
+                        "configs evaluate with")
     p.add_argument("--device", default="cuda")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--plot", default=None, help="write an overlay of both models' trajectories here")
@@ -131,11 +142,38 @@ def main():
     nl = base.normalize_targets({"action": los})["action"].flatten(1)
     pref = nl - nw                                     # (obs, D); samples move winner-ward along +pref
 
+    sampler = args.sampler
+    if sampler == "auto":
+        sampler = "ired" if hasattr(base.diffusion, "opt_energy") else "ddim"
+    opt_params = cfg.eval.opt_params[0] if sampler == "ired" else None
+    if opt_params is not None:
+        assert not opt_params.get("langevin", False), \
+            "langevin injects noise outside `generator`, so the two chains would not share it"
+        print(f"sampler: ired, opt_params {dict(opt_params)}  "
+              f"(energy steps only at the last {opt_params['t_subset']} timesteps)")
+    else:
+        print(f"sampler: {sampler}")
+
+    def sample_path(owner, gc_owner):
+        """(x0, [(t, x_t), ...]) along `owner`'s own chain, for the configured sampler."""
+        gen = torch.Generator(device=args.device).manual_seed(args.seed)
+        if sampler == "ddim":
+            return owner.diffusion.conditional_sample(B, global_cond=gc_owner, generator=gen,
+                                                      return_path=True)
+        # opt_energy keeps `sample` at the sqrt(abar_t) scale, so grad_history's first entry per
+        # timestep -- the state BEFORE that timestep's reprojection, stored divided by sqrt(abar_t)
+        # -- is the query point once that scaling is undone.
+        x0, hist = owner.diffusion.opt_energy(
+            B, global_cond=gc_owner, generator=gen, steps_per_timestep=opt_params["n_opt"],
+            opt_subset=opt_params["t_subset"], denoise=opt_params["denoise"],
+            langevin=False, return_grad_steps=True)
+        abar = owner.diffusion.noise_scheduler.alphas_cumprod.to(x0.device)
+        return x0, [(t, hist[t][0]["pos"] * abar[t].sqrt()) for t in sorted(hist, reverse=True)
+                    if hist[t]]
+
     def report(owner, gc_owner, label):
         """The whole decomposition, on `owner`'s sampling path. Returns (cos_pref, frac)."""
-        gen = torch.Generator(device=args.device).manual_seed(args.seed)
-        _, path = owner.diffusion.conditional_sample(B, global_cond=gc_owner, generator=gen,
-                                                     return_path=True)
+        _, path = sample_path(owner, gc_owner)
 
         # --- per-timestep shift, and the field it is a shift of ---
         print(f"\n### d = eps_hat_finetuned - eps_hat_base on the {label.upper()} policy's path ###")
@@ -210,8 +248,7 @@ def main():
 
         xy = {}
         for lab, (pol, gc) in owners.items():   # same seed => same starting noise for both
-            gen = torch.Generator(device=args.device).manual_seed(args.seed)
-            x0 = pol.diffusion.conditional_sample(B, global_cond=gc, generator=gen)
+            x0, _ = sample_path(pol, gc)        # same sampler as the tables above
             xy[lab] = pol.unnormalize_outputs({"action": x0})["action"].cpu().numpy()
         k = min(6, n_obs)
         fig, axes = plt.subplots(1, k, figsize=(3.2 * k, 3.4), squeeze=False)
