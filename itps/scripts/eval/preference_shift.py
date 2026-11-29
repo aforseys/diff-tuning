@@ -2,17 +2,25 @@
 """
 Is preference finetuning applying a near-constant SHIFT to the field, aimed away from the losers?
 
-Computes d = eps_hat_finetuned - eps_hat_base at fixed query points -- the base policy's own DDIM
-rollout states, all `num_inference_steps` of them -- and decomposes d per observation:
+Computes d = eps_hat_finetuned - eps_hat_base at fixed query points -- one policy's own DDIM
+rollout states, all `num_inference_steps` of them -- and decomposes d per observation.
+
+--query-path picks whose states those are, and it matters. At the first step the state is pure
+randn, so both policies genuinely visit it and the comparison is on-distribution for both. Below
+that the two chains diverge, so the base's path probes the finetuned field where the finetuned
+policy may never go. Run `both` to see whether the difference is worse where it actually samples.
+
+The decomposition:
 
     d = m_o + r      m_o = mean of d over (samples, timesteps) for observation o
                      r   = the residual
 
   * If ||m_o|| dominates, the change is essentially the same vector at every action and timestep
     within an observation: a constant shift, not a reshaped landscape.
-  * Then the direction test: cos(m_o, mean(x_loser - x_winner)) over that observation's preference
-    pairs. Strong positive alignment means the shift points along loser->winner, i.e. the preference
-    term moved the field bodily rather than digging a dip at the winner.
+  * Then the direction test: cos(m_o, mean(winner - loser)) over that observation's preference
+    pairs. MIND THE SIGN. x0_pred = (x_t - sqrt(1-abar) eps_hat)/sqrt(abar), so d x0 / d eps_hat is
+    negative: a shift in eps_hat moves the SAMPLE the opposite way. A strongly NEGATIVE cosine here
+    therefore means the samples move winner-ward, i.e. the preference term is steering correctly.
   * Two controls are printed beside it, because a cosine alone proves nothing in 128-D:
       - cos against a random direction (chance level, ~0 +- 1/sqrt(D))
       - cos(m_o, eps_hat_base) -- if the shift lies along the field itself it is a rescale,
@@ -87,6 +95,8 @@ def main():
     p.add_argument("--losers", required=True)
     p.add_argument("--n-obs", type=int, default=20, help="preference episodes (= observations) to use")
     p.add_argument("--n-samples", type=int, default=16, help="rollouts per observation")
+    p.add_argument("--query-path", default="base", choices=["base", "finetuned", "both"],
+                   help="whose rollout states to measure d at; see the module docstring")
     p.add_argument("--device", default="cuda")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--plot", default=None, help="write an overlay of both models' trajectories here")
@@ -117,64 +127,80 @@ def main():
     )
     B = gc_base.shape[0]
 
-    # Query points: the BASE policy's own sampling path, every timestep it visits.
-    gen = torch.Generator(device=args.device).manual_seed(args.seed)
-    x0_base, path = base.diffusion.conditional_sample(B, global_cond=gc_base, generator=gen,
-                                                      return_path=True)
-
-    # --- per-timestep shift, and the field it is a shift of ---
-    print(f"\n### d = eps_hat_finetuned - eps_hat_base on the base policy's path ###")
-    print(f"{'t':>5}{'|d|':>10}{'|eps_base|':>12}{'|d|/|eps|':>11}{'cos(d, eps_base)':>18}")
-    deltas, eps_bases = [], []
-    for t, xt in path:
-        eb = eps_at(base, xt, t, gc_base)
-        et = eps_at(tuned, xt, t, gc_tuned)
-        d = (et - eb).flatten(1)
-        deltas.append(d)
-        eps_bases.append(eb.flatten(1))
-        nd, ne = d.norm(dim=1).mean().item(), eb.flatten(1).norm(dim=1).mean().item()
-        print(f"{t:>5}{nd:>10.3f}{ne:>12.3f}{nd / max(ne, 1e-9):>11.3f}"
-              f"{cos_rows(d, eb.flatten(1)).mean().item():>18.4f}")
-
-    T = len(deltas)
-    d_all = torch.stack(deltas, 1).reshape(n_obs, S * T, D)      # (obs, samples*timesteps, D)
-    eps_all = torch.stack(eps_bases, 1).reshape(n_obs, S * T, D)
-
-    # --- mean / residual split, per observation ---
-    m = d_all.mean(dim=1)                                         # (obs, D)
-    r = d_all - m.unsqueeze(1)
-    pow_m = (m ** 2).sum(dim=1)                                   # energy in the constant part
-    pow_r = (r ** 2).sum(dim=2).mean(dim=1)                       # mean energy in the residual
-    frac = pow_m / (pow_m + pow_r)
-
-    print("\n### variance split within each observation ###")
-    print("fraction of ||d||^2 carried by the per-observation MEAN (1.0 = a pure constant shift)")
-    q = torch.quantile(frac, torch.tensor([0.05, 0.5, 0.95], device=frac.device))
-    print(f"  mean {frac.mean().item():.4f}   p5 {q[0]:.4f}   median {q[1]:.4f}   p95 {q[2]:.4f}")
-    print(f"  ||m_o|| mean {pow_m.sqrt().mean().item():.4f}   "
-          f"rms residual {pow_r.sqrt().mean().item():.4f}")
-    print("  (a shift that were pure noise across samples/timesteps would put ~"
-          f"{1.0 / (S * T):.4f} here by chance)")
-
-    # --- direction: does the shift point along loser -> winner? ---
     nw = base.normalize_targets({"action": win})["action"].flatten(1)
     nl = base.normalize_targets({"action": los})["action"].flatten(1)
-    pref = nl - nw                                                # (obs, D), loser -> winner is -pref
-    cos_pref = cos_rows(m, -pref)                                 # +1 => m points winner-ward
-    rand = torch.randn_like(m)
-    cos_rand = cos_rows(m, rand)
-    cos_eps = cos_rows(m, eps_all.mean(dim=1))
+    pref = nl - nw                                     # (obs, D); samples move winner-ward along +pref
 
-    print("\n### direction of the per-observation mean shift ###")
-    for name, c in (("vs (winner - loser)", cos_pref),
-                    ("vs random  [control]", cos_rand),
-                    ("vs eps_base [rescale?]", cos_eps)):
-        qq = torch.quantile(c, torch.tensor([0.05, 0.5, 0.95], device=c.device))
-        print(f"  {name:24s} mean {c.mean().item():+.4f}   "
-              f"p5 {qq[0]:+.4f}   median {qq[1]:+.4f}   p95 {qq[2]:+.4f}")
-    print(f"  chance level for cosine in {D}-D is ~0 +- {1 / np.sqrt(D):.4f}")
-    print(f"  shift as a fraction of the winner-loser gap: "
-          f"{(pow_m.sqrt() / pref.norm(dim=1)).mean().item():.4f}")
+    def report(owner, gc_owner, label):
+        """The whole decomposition, on `owner`'s sampling path. Returns (cos_pref, frac)."""
+        gen = torch.Generator(device=args.device).manual_seed(args.seed)
+        _, path = owner.diffusion.conditional_sample(B, global_cond=gc_owner, generator=gen,
+                                                     return_path=True)
+
+        # --- per-timestep shift, and the field it is a shift of ---
+        print(f"\n### d = eps_hat_finetuned - eps_hat_base on the {label.upper()} policy's path ###")
+        print(f"{'t':>5}{'|d|':>10}{'|eps_base|':>12}{'|eps_tuned|':>13}{'|d|/|eps|':>11}"
+              f"{'cos(d, eps_base)':>18}")
+        deltas, eps_bases = [], []
+        for t, xt in path:
+            eb = eps_at(base, xt, t, gc_base).flatten(1)
+            et = eps_at(tuned, xt, t, gc_tuned).flatten(1)
+            d = et - eb
+            deltas.append(d)
+            eps_bases.append(eb)
+            nd, ne = d.norm(dim=1).mean().item(), eb.norm(dim=1).mean().item()
+            print(f"{t:>5}{nd:>10.3f}{ne:>12.3f}{et.norm(dim=1).mean().item():>13.3f}"
+                  f"{nd / max(ne, 1e-9):>11.3f}{cos_rows(d, eb).mean().item():>18.4f}")
+
+        T = len(deltas)
+        d_all = torch.stack(deltas, 1).reshape(n_obs, S * T, D)   # (obs, samples*timesteps, D)
+        eps_all = torch.stack(eps_bases, 1).reshape(n_obs, S * T, D)
+
+        # --- mean / residual split, per observation ---
+        # NOTE this pools timesteps, and d varies strongly with t, so a low fraction is NOT
+        # evidence of noise -- most of the residual is t-structure. Read it with the table above.
+        m = d_all.mean(dim=1)                                     # (obs, D)
+        r = d_all - m.unsqueeze(1)
+        pow_m = (m ** 2).sum(dim=1)                               # energy in the constant part
+        pow_r = (r ** 2).sum(dim=2).mean(dim=1)                   # mean energy in the residual
+        frac = pow_m / (pow_m + pow_r)
+
+        print("\n### variance split within each observation ###")
+        print("fraction of ||d||^2 carried by the per-observation MEAN (1.0 = a pure constant shift)")
+        q = torch.quantile(frac, torch.tensor([0.05, 0.5, 0.95], device=frac.device))
+        print(f"  mean {frac.mean().item():.4f}   p5 {q[0]:.4f}   median {q[1]:.4f}   p95 {q[2]:.4f}")
+        print(f"  ||m_o|| mean {pow_m.sqrt().mean().item():.4f}   "
+              f"rms residual {pow_r.sqrt().mean().item():.4f}")
+        print("  (a shift that were pure noise across samples/timesteps would put ~"
+              f"{1.0 / (S * T):.4f} here by chance)")
+
+        # --- direction: where does the shift move the SAMPLE? ---
+        cos_pref = cos_rows(m, -pref)        # see the docstring: NEGATIVE => samples move winner-ward
+        cos_rand = cos_rows(m, torch.randn_like(m))
+        cos_eps = cos_rows(m, eps_all.mean(dim=1))
+
+        print("\n### direction of the per-observation mean shift ###")
+        for name, c in (("vs (winner - loser)", cos_pref),
+                        ("vs random  [control]", cos_rand),
+                        ("vs eps_base [rescale?]", cos_eps)):
+            qq = torch.quantile(c, torch.tensor([0.05, 0.5, 0.95], device=c.device))
+            print(f"  {name:24s} mean {c.mean().item():+.4f}   "
+                  f"p5 {qq[0]:+.4f}   median {qq[1]:+.4f}   p95 {qq[2]:+.4f}")
+        print("  NEGATIVE vs (winner - loser) => the samples move TOWARD the winner.")
+        print("  A large |vs eps_base| means the mean shift is itself partly a rescale of the field,"
+              "\n  so the winner-loser number is contaminated and is not a clean sideways offset.")
+        print(f"  chance level for cosine in {D}-D is ~0 +- {1 / np.sqrt(D):.4f}")
+        print(f"  shift as a fraction of the winner-loser gap: "
+              f"{(pow_m.sqrt() / pref.norm(dim=1)).mean().item():.4f}")
+        return cos_pref, frac
+
+    owners = {"base": (base, gc_base), "finetuned": (tuned, gc_tuned)}
+    which = list(owners) if args.query_path == "both" else [args.query_path]
+    cos_pref, frac = None, None
+    for name in which:
+        c, f = report(*owners[name], name)
+        if cos_pref is None:          # plot titles use the first path reported
+            cos_pref, frac = c, f
 
     # --- visual: same noise, both models ---
     if args.plot:
@@ -182,12 +208,11 @@ def main():
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt
 
-        gen = torch.Generator(device=args.device).manual_seed(args.seed)
-        x0_tuned = tuned.diffusion.conditional_sample(B, global_cond=gc_tuned, generator=gen)
-        xy = {
-            "base": base.unnormalize_outputs({"action": x0_base})["action"].cpu().numpy(),
-            "finetuned": tuned.unnormalize_outputs({"action": x0_tuned})["action"].cpu().numpy(),
-        }
+        xy = {}
+        for lab, (pol, gc) in owners.items():   # same seed => same starting noise for both
+            gen = torch.Generator(device=args.device).manual_seed(args.seed)
+            x0 = pol.diffusion.conditional_sample(B, global_cond=gc, generator=gen)
+            xy[lab] = pol.unnormalize_outputs({"action": x0})["action"].cpu().numpy()
         k = min(6, n_obs)
         fig, axes = plt.subplots(1, k, figsize=(3.2 * k, 3.4), squeeze=False)
         for o in range(k):
