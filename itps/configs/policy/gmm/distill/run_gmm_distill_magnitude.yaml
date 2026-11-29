@@ -1,0 +1,43 @@
+# @package _global_
+# MAGNITUDE-energy distillation -- the R4 shape, as the alternative to the product student.
+#
+# WHY: with a product energy the preference term can only lower E = 0.5*sum(noisy_action * output)
+# by turning the UNet output AWAY from the noisy action, which tilts eps_hat sideways and steers
+# trajectories into walls. With magnitude, E = sum(output^2), the only way down is to make the
+# output SMALLER, which rescales eps_hat without rotating it. Measured on the large maze: collision
+# rate and win rate move together on a line across finetune_loss_weight (2/5/10 and 1/0.5), so no
+# weight separates them -- the cheap descent direction is being taken every time. The October
+# magnitude base held collision under 1% at weight 2 for exactly this reason.
+#
+# NO init_from_teacher: with magnitude, eps_hat = 2 J^T output, which is not the teacher's eps for
+# any weights, so DP weights do not transfer. R4 trained from scratch and landed within ~1 point of
+# R1 on the sparse maze (4-5% vs 3-4%), and [[energy-distillation-result]] records magnitude ~
+# product under distillation generally -- so the state-distribution benefit survives the switch.
+defaults:
+  - /policy/gmm/pretrain/gmm_ebm
+  - _self_
+
+config_name: null   # filled by run_job.py
+
+teacher_policy_path: 'data/gmm/general/train/2026.09.18/gmm_2026.09.18.13.50.01_gmm_diffusion/checkpoints/last/pretrained_model'
+init_from_teacher: false   # magnitude cannot warm-start from DP weights; see header
+
+hydra:
+  run:
+    dir: data/gmm/general/distill/${now:%Y.%m.%d}/${hydra.job.name}
+  job:
+    name: gmm_${now:%Y.%m.%d.%H.%M.%S}_${env.name}_distill_magnitude
+
+wandb:
+  project: gmm-distill
+
+training:
+  offline_steps: 2500
+
+policy:
+  energy_mode: magnitude
+  distill_sampler: teacher_rollout
+  distill_target: teacher_eps
+  # The contrastive term belongs to the ordinary loss, i.e. to the anchor, and the anchor is off.
+  supervise_energy_landscape: false
+  energy_landscape_loss_weight: 0.0
