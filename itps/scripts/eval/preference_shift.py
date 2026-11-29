@@ -2,16 +2,16 @@
 """
 Is preference finetuning applying a near-constant SHIFT to the field, aimed away from the losers?
 
-Computes d = eps_hat_finetuned - eps_hat_base at fixed query points -- one policy's own DDIM
-rollout states, all `num_inference_steps` of them -- and decomposes d per observation.
+Computes d = eps_hat_finetuned - eps_hat_base at fixed query points -- one policy's own rollout
+states, all `num_inference_steps` of them -- and decomposes d per observation.
 
 Two flags pick the query states, and both matter:
 
   --query-path  whose chain to follow. At the first step the state is pure randn, so both policies
                 genuinely visit it and that row is on-distribution either way. Below it the chains
                 diverge, so the base's path probes the finetuned field where it may never go.
-  --sampler     which chain. `ddim` is conditional_sample. `ired` is opt_energy with the base
-                config's eval.opt_params -- a DIFFERENT state sequence, not a variant of the same
+  --sampler     which chain. `ddim` is conditional_sample. `ired` is opt_energy with the FINETUNED
+                run's eval.opt_params -- a DIFFERENT state sequence, not a variant of the same
                 one: it reprojects to a clamped x0 estimate at every timestep and rescales between
                 them, with no DDIM step and no re-noising, so below t = T its states sit at the
                 sqrt(abar_t) scale rather than the sqrt(abar) x0 + sqrt(1-abar) eps of a real x_t.
@@ -44,6 +44,7 @@ Run on the cluster (needs both checkpoints and the preference npz):
 """
 
 import argparse
+import json
 
 import numpy as np
 import torch
@@ -108,6 +109,10 @@ def main():
                    help="which chain generates the query states AND the plotted trajectories. "
                         "auto = ired whenever the policy supports it, since that is what the maze "
                         "configs evaluate with")
+    p.add_argument("--opt-params", default=None,
+                   help='IRED settings as JSON, e.g. \'{"n_opt": 1, "t_subset": 5, "denoise": true}\'. '
+                        "Default: the finetuned run's eval.opt_params, else the base's -- a distilled "
+                        "base is evaluated with ddim only and has an empty list")
     p.add_argument("--device", default="cuda")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--plot", default=None, help="write an overlay of both models' trajectories here")
@@ -115,7 +120,7 @@ def main():
 
     torch.manual_seed(args.seed)
     base, cfg = load_policy(args.base, args.device)
-    tuned, _ = load_policy(args.finetuned, args.device)
+    tuned, tuned_cfg = load_policy(args.finetuned, args.device)
 
     # A field difference is meaningless if the two normalize differently.
     for mod in ("normalize_inputs", "unnormalize_outputs"):
@@ -145,12 +150,25 @@ def main():
     sampler = args.sampler
     if sampler == "auto":
         sampler = "ired" if hasattr(base.diffusion, "opt_energy") else "ddim"
-    opt_params = cfg.eval.opt_params[0] if sampler == "ired" else None
-    if opt_params is not None:
+    opt_params = None
+    if sampler == "ired":
+        if args.opt_params:
+            opt_params = json.loads(args.opt_params)
+        else:
+            # The FINETUNED run's settings first: it is the eval being reproduced. A distilled base
+            # is evaluated with ddim only, so its own eval.opt_params is an empty list.
+            for c, src in ((tuned_cfg, "finetuned"), (cfg, "base")):
+                lst = c.eval.get("opt_params") or []
+                if len(lst):
+                    opt_params, origin = dict(lst[0]), f"{src} config"
+                    break
+            assert opt_params is not None, (
+                "neither config sets eval.opt_params; pass --opt-params or --sampler ddim")
+        origin = "--opt-params" if args.opt_params else origin
         assert not opt_params.get("langevin", False), \
             "langevin injects noise outside `generator`, so the two chains would not share it"
-        print(f"sampler: ired, opt_params {dict(opt_params)}  "
-              f"(energy steps only at the last {opt_params['t_subset']} timesteps)")
+        print(f"sampler: ired, opt_params {opt_params} (from {origin}); "
+              f"energy steps only at the last {opt_params['t_subset']} timesteps")
     else:
         print(f"sampler: {sampler}")
 
