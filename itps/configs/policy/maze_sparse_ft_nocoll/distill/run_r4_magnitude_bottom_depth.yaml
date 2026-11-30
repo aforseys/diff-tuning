@@ -1,0 +1,195 @@
+# @package _global_
+# PAIRS: regenerated with --drop-collisions, so no pair has a colliding winner OR loser.
+# Candidate filtering happens before pairing, so the pool shrinks quadratically -- counts
+# fell only slightly (366->360, 354->353, 376->359, 480->434), i.e. wall hits were rare.
+# Sparse-maze preference finetuning of the R4 distilled student (MAGNITUDE).
+#
+# THE QUESTION: on large maze, a product distilled base floors at 5-10% collision under preference
+# finetuning while the October magnitude EBM holds <1%. But there, magnitude-vs-product is confounded
+# with distilled-vs-not and landscape-supervised-vs-not. R4 and R2 are both distilled from the same
+# sparse DP teacher, both scratch-init, both teacher_rollout/teacher_eps, landscape off in both --
+# they differ in `energy_mode` and nothing else. Run this against run_r2_product_bottom_depth.yaml
+# and the only variable is the parameterization.
+#
+# ANCHOR: distillation against the frozen sparse DP teacher, i.e. the exact term R4 and R2
+# were distilled with, rather than the on-manifold denoising loss. The sibling
+# configs/policy/maze_sparse_ft_distill/ run the denoising anchor; everything else is identical, so
+# the two directories isolate the anchor.
+#
+# Hyperparameters are the October large-maze best: lr 1e-5, batch 32, 500 steps,
+# finetune_loss_weight 2, timestep_support all, n_queries 100, drop_n_last_frames 62.
+#
+# Differences from the large setup that are shared by BOTH arms (so they do not affect the
+# comparison, but do mean these numbers are not directly comparable to the large ones):
+#   - conditional, not unconditional. R4/R2 descend from the goal-conditioned sparse DP.
+#   - obs_goal_dist (per-observation goals) rather than finetune_goal_dist (one fixed goal).
+#   - the preference is bottom_depth_rate, not goal steering.
+
+seed: 100000
+dataset_repo_id: maze2d
+condition_type: conditional
+env_type: sparse
+
+# No `base` entry: the winners and losers are pooled into the base dataset, so the denoising
+# anchor uses only the finetuning samples. Pairs: bottom_depth_rate at --score-threshold 0.25
+# (360 train / 353 test). The threshold is NOT recorded in the filename -- it is recorded here.
+dataset_root:
+  pos: 'data/maze_comparisons/sparse_bottom_depth_rate_train_maze_20261129_235553_shuffled_nocoll_winners.npz'
+  neg: 'data/maze_comparisons/sparse_bottom_depth_rate_train_maze_20261129_235553_shuffled_nocoll_losers.npz'
+
+# R4: magnitude, scratch init, teacher_rollout/teacher_eps.
+# FILL IN -- `ls -d data/maze2d_dp/sparse/gc/distill/*/*r4_magnitude_scratch_rollout`
+pretrained_policy_path: 'data/maze2d_dp/sparse/gc/distill/2026.11.24/01.57.08_maze2d_r4_magnitude_scratch_rollout/checkpoints/last/pretrained_model'
+
+# The sparse DP that R4 and R2 were both distilled FROM. The distill anchor regresses
+# eps_hat onto its eps at teacher-rollout states.
+# NOTE train.py copies the teacher's normalisers onto the student whenever this is set;
+# here that is a no-op, since distillation already copied them teacher->student.
+teacher_policy_path: 'data/maze2d_dp/sparse/gc/train/dp_sparse_gc/pretrained_model'
+
+wandb:
+  enable: true
+  project: maze-sparse-ft
+
+config_name: ???  # Set at runtime by run_job.py
+
+hydra:
+  run:
+    dir: data/maze2d_dp/sparse/gc/tune/${now:%Y.%m.%d}/${hydra.job.name}
+  job:
+    name: sparse_ftda_nocoll_r4_magnitude_bottom_depth_w${policy.finetune_loss_weight}_${now:%Y.%m.%d.%H.%M.%S}_${env.name}_${policy.name}
+
+device: "cuda"
+
+training:
+  train_only_FiLM: false
+  offline_steps: 500
+  online_steps: 0
+  eval_freq: 50
+  save_freq: ${training.offline_steps}   # final model only
+  log_freq: 50
+  save_checkpoint: True
+  batch_size: 32
+  num_workers: 4
+  grad_clip_norm: 10
+  lr: 1.0e-5
+  lr_scheduler: cosine
+  lr_warmup_steps: 50
+  adam_betas: [0.95, 0.999]
+  adam_eps: 1.0e-8
+  adam_weight_decay: 1.0e-6
+  online_steps_between_rollouts: 1
+  n_queries: 100            # cap the preference pairs used for training (360 are available)
+
+  delta_timestamps:
+    observation.environment_state: "[i / ${fps} for i in range(1 - ${policy.n_obs_steps}, 1)]"
+    observation.state: "[i / ${fps} for i in range(1 - ${policy.n_obs_steps}, 1)]"
+    action: "[i / ${fps} for i in range(1 - ${policy.n_obs_steps}, 1 - ${policy.n_obs_steps} + ${policy.horizon})]"
+    episode_goal: "[0]"     # goal-conditioned; the pair npz carries per-pair goals
+
+  goal_horizon: 64
+
+  # = policy.horizon - 2. A pooled preference episode is 63 rows (the generator writes 64 and the
+  # loader drops each episode's timeout row), so this keeps only row 0: the episode-start window.
+  # 200 anchors in all (100 winners + 100 losers), so batch_size must stay <= 200.
+  drop_n_last_frames: 62
+
+eval:
+  n_samples: 32
+  opt_params: [{'n_opt': 1, 't_subset': 5, 'denoise': True}]
+  methods: ['ired', 'ddim']
+  goal: null                # conditional: goals come per-observation, not from a fixed point
+  # bottom_depth_rate is the preference being taught, so it is the metric to watch climb.
+  metrics: [collision_rate, obs_goal_dist, bottom_depth_rate]
+  train_obs: data/maze_obs/set_obs_gc_40_min5_max7_seed0_20260430_031349_train
+  test_obs: data/maze_obs/set_obs_gc_40_min5_max7_seed0_20260430_031349_test
+
+  pref_metric: bottom_depth_rate
+  # true -> DEFAULT_SCORE_THRESHOLDS['bottom_depth_rate'] = 0.25, which is exactly the
+  # --score-threshold these pairs were minted at, so no test pair is discarded as a tie and the
+  # win rate is scored on comparisons of the same difficulty the model was trained on.
+  default_tie_tol: true
+  pref_test_set:
+    # Held out by start state: generated from the _test obs split, same threshold as train.
+    winners: 'data/maze_comparisons/sparse_bottom_depth_rate_test_maze_20261129_235556_shuffled_nocoll_winners.npz'
+    losers: 'data/maze_comparisons/sparse_bottom_depth_rate_test_maze_20261129_235556_shuffled_nocoll_losers.npz'
+  pref_test_n: 100
+  pref_test_seed: 0
+
+  # Denoising error on the original sparse demonstrations -- what finetuning cost on the
+  # pretraining distribution.
+  dmse_dataset: 'data/maze2d-sparse-v3.hdf5'
+  dmse_n: 1000
+  dmse_seed: 0
+
+policy:
+  name: ebm_diffusion
+  finetune_anchor: distill      # replaces the on-manifold MSE anchor
+  distill_sampler: teacher_rollout
+  distill_target: teacher_eps   # matches how R4 was distilled
+  energy_mode: magnitude        # MUST match the R4 checkpoint; EBMWrapper has no parameters,
+                                # so a mismatch loads strictly and trains silently wrong.
+
+  # Input / output structure. Matches maze_sparse_ebm.yaml, which R4 was trained from.
+  n_obs_steps: 2
+  horizon: 64
+  n_action_steps: 8
+
+  input_shapes:
+    observation.environment_state: [2]
+    observation.state: ["${env.state_dim}"]
+    episode_goal: [2]
+  output_shapes:
+    action: ["${env.action_dim}"]
+
+  input_normalization_modes:
+    observation.environment_state: min_max
+    observation.state: min_max
+    episode_goal: min_max
+  output_normalization_modes:
+    action: min_max
+
+  # Architecture / modeling.
+  vision_backbone: resnet18
+  crop_shape: [84, 84]
+  crop_is_random: True
+  pretrained_backbone_weights: null
+  use_group_norm: True
+  spatial_softmax_num_keypoints: 32
+  # Unet.
+  down_dims: [128, 256, 512]
+  kernel_size: 5
+  n_groups: 8
+  diffusion_step_embed_dim: 128
+  use_film_scale_modulation: True
+  # Noise scheduler.
+  noise_scheduler_type: DDIM
+  num_train_timesteps: 100
+  beta_schedule: squaredcos_cap_v2
+  beta_start: 0.0001
+  beta_end: 0.02
+  prediction_type: epsilon
+  clip_sample: True
+  clip_sample_range: 1.0
+
+  # Inference
+  num_inference_steps: 10
+
+  # Loss computation
+  do_mask_loss_for_padding: True
+
+  gradient_loss_weight: 1.0
+
+  timestep_support: all
+
+  supervise_energy_landscape: false
+  energy_landscape_loss_weight: 0.0
+
+  finetune_energy_landscape: true
+  finetune_loss_weight: 2
+
+  finetune_demos: false
+  demo_finetune_loss_weight: 0.0
+
+  finetune_dpo: false
+  finetune_dpo_forward_kl: false
