@@ -278,12 +278,16 @@ def _subsample_xy_path(xy_points, threshold):
     return np.array(kept)
 
 
-def extract_preference_pairs(loadpath, savepath, maze_type='large', score_threshold=None, metric='similarity_score', metric_kwargs=None, viz=False, prefix=None, shuffle=False, shuffle_seed=None):
+def extract_preference_pairs(loadpath, savepath, maze_type='large', score_threshold=None, metric='similarity_score', metric_kwargs=None, viz=False, prefix=None, shuffle=False, shuffle_seed=None, drop_collisions=False):
     prefix = (prefix + '_' if prefix else '') + 'maze_' + time.strftime("%Y%m%d_%H%M%S")
     if shuffle:
         # Mark shuffled datasets in the filename so it's obvious a subset (e.g. an
         # n_queries cap) draws from a mix of observations rather than the first few.
         prefix += '_shuffled'
+    if drop_collisions:
+        # Same reason as _shuffled: the candidate pool is narrower than the trials file
+        # implies, and nothing else in the filename records it.
+        prefix += '_nocoll'
 
     if score_threshold is None:
         score_threshold = DEFAULT_SCORE_THRESHOLDS[metric]
@@ -377,9 +381,28 @@ def extract_preference_pairs(loadpath, savepath, maze_type='large', score_thresh
         else:
             raise NotImplementedError(f"Metric '{metric}' is not implemented.")
 
+        # Candidates that hit a wall. `trial["collisions"]` is check_maze_collision over the
+        # raw xy_pred at collection time -- the same definition eval_maze uses, computed before
+        # the GUI integer rounding, so it is stricter than recomputing from `pred_traj` here.
+        # NaN steps already count as collisions there.
+        keep = None
+        if drop_collisions:
+            assert "collisions" in trial, (
+                f"trial {trial.get('trial_idx')} has no 'collisions' field; it predates "
+                "collision recording, so --drop-collisions cannot be applied to this file."
+            )
+            keep = ~np.asarray(trial["collisions"], dtype=bool)
+            assert len(keep) == len(scores), (
+                f"collisions has {len(keep)} entries for {len(scores)} candidates"
+            )
+
         trial_pairs = []
         for i in range(len(scores)):
+            if keep is not None and not keep[i]:
+                continue
             for j in range(i + 1, len(scores)):
+                if keep is not None and not keep[j]:
+                    continue
                 if abs(scores[i] - scores[j]) >= score_threshold:
                     winner, loser = (i, j) if scores[i] > scores[j] else (j, i)
                     trial_pairs.append({
@@ -772,6 +795,7 @@ if __name__ == "__main__":
     parser.add_argument('--prefix', type=str, default=None, help="Optional prefix to prepend to output filenames")
     parser.add_argument('--shuffle', action='store_true', help="Shuffle saved preference pairs (adds '_shuffled' to the filename) so a subset isn't all from the same observations")
     parser.add_argument('--shuffle-seed', type=int, default=0, help="Seed for --shuffle, for reproducible shuffles (default: 0)")
+    parser.add_argument('--drop-collisions', action='store_true', help="Exclude candidate trajectories that hit a wall before pairing (adds '_nocoll' to the filename), so no pair has a colliding winner OR loser")
     parser.add_argument('--seed', type=int, default=0, help="Random seed for reproducibility (used by --gen-obs)")
     parser.add_argument('--split', type=float, default=None, help="Train fraction for train/test split (e.g. 0.8 for 80/20)")
     parser.add_argument('--viz-pairs', action='store_true', help="Visualize saved preference pairs from .npz files")
@@ -865,5 +889,6 @@ if __name__ == "__main__":
             prefix=args.prefix,
             shuffle=args.shuffle,
             shuffle_seed=args.shuffle_seed,
+            drop_collisions=args.drop_collisions,
         )
         sys.exit(0)
