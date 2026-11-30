@@ -414,19 +414,39 @@ def train(cfg: DictConfig, out_dir: str | None = None, job_name: str | None = No
         for mod in ("normalize_inputs", "normalize_targets", "unnormalize_outputs"):
             getattr(policy, mod).load_state_dict(getattr(ref_policy, mod).state_dict())
 
+        # Weights only. This is not the resume path, so the optimizer, LR schedule, step counter,
+        # grad scaler and RNG all stay freshly initialized.
+        # Copy named submodules rather than the whole state_dict: `diffusion.model` aliases the UNet
+        # (EBMWrapper wraps it and adds no parameters of its own) and the two policy classes store
+        # that alias under different names, so a whole-policy strict load would not line up.
+        #
+        # The encoder is copied whenever a teacher is present, independent of init_from_teacher: it
+        # maps observations to global_cond identically in both energy modes, so the copy is always
+        # correct. Only the UNet's OUTPUT MAP is mode-dependent -- eps_hat is linear in it under
+        # product (a copy transfers the teacher's field) and quadratic under magnitude (it does not,
+        # for any weight rescale, since the required factor tracks the denoiser's t-varying gain).
+        # So init_from_teacher gates the UNet alone, and on a visual policy it reads as:
+        #   false -> encoder only      true -> encoder + UNet
+        # with init_encoder_from_teacher: false available to suppress the encoder copy too.
+        # No-op for every pre-existing config: maze/GMM have no rgb_encoder, and the only configs
+        # with both a teacher and an encoder (the robot product distills) set init_from_teacher true.
+        # `init_encoder_from_teacher` defaults to true, i.e. an encoder transfers unless a config
+        # opts out. The opt-out exists only to run a true copy-nothing control.
+        copied = set()
+        if hasattr(policy.diffusion, "rgb_encoder") and cfg.get("init_encoder_from_teacher", True):
+            copied |= {"rgb_encoder"}
         if cfg.get("init_from_teacher"):
-            # Weights only. This is not the resume path, so the optimizer, LR schedule, step counter,
-            # grad scaler and RNG all stay freshly initialized.
-            # Copy named submodules rather than the whole state_dict: `diffusion.model` aliases the UNet
-            # (EBMWrapper wraps it and adds no parameters of its own) and the two policy classes store
-            # that alias under different names, so a whole-policy strict load would not line up.
-            copied = {"unet"} | ({"rgb_encoder"} if hasattr(policy.diffusion, "rgb_encoder") else set())
-            for name in copied:
-                getattr(policy.diffusion, name).load_state_dict(
-                    getattr(ref_policy.diffusion, name).state_dict()
-                )
+            copied |= {"unet"}
+        for name in copied:
+            getattr(policy.diffusion, name).load_state_dict(
+                getattr(ref_policy.diffusion, name).state_dict()
+            )
+        if cfg.get("init_from_teacher"):
+            # Only meaningful when a FULL init is intended; with the UNet deliberately left random
+            # it would fire on the UNet itself.
             leftover = {n.split(".")[0] for n, _ in policy.diffusion.named_parameters()} - copied - {"model"}
             assert not leftover, f"teacher init would skip learnable submodules: {leftover}"
+        if copied:
             logging.info(f"initialized {sorted(copied)} from teacher {teacher_path}")
 
     # EMA of the policy weights, wired exactly as in Diffusion Policy's train workspace: a deepcopy taken
