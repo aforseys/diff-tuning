@@ -1,0 +1,77 @@
+# @package _global_
+# run_distill_magnitude_measured.yaml with the UNet ALSO copied from the teacher. One key differs
+# between the two files, so they are a clean A/B on the question: is a DP UNet's learned features
+# worth more than its wrong-by-construction initial field costs?
+#
+# Both arms copy the encoder, so neither is handicapped on perception and the comparison isolates
+# the UNet. Read them against each other on loss_distill in the first ~10k steps -- that early
+# cross-comparison is the only signal available, since there is no robot eval.
+#
+# WHY SCRATCH INIT IS FORCED HERE, not a preference: a DP weight copy does not transfer the
+# teacher's field under magnitude. Linearize the copied net as out ~ A x with out = eps_teacher:
+#   product    eps_hat = 0.5 (out + J^T x) = A x = out for symmetric A -- A's gain CANCELS.
+#   magnitude  eps_hat = 2 J^T out = 2 A^T A x; for A = cI that is 2c^2 x against a target of c x,
+#              so a weight rescale lambda would need lambda^2 = 1/(2c), and c (the denoiser's local
+#              gain) varies with t. No single lambda works.
+# This is about the DEGREE of eps_hat in the net output, not about product's 0.5 constant.
+#
+# WHAT init_from_teacher: false MEANS HERE -- ENCODER ONLY, NOT NOTHING.
+# The argument above is about the UNet's output map. It says nothing about the VISUAL ENCODER, which
+# maps observations to global_cond identically in both energy modes, so copying it is always
+# correct. train.py now copies rgb_encoder whenever a teacher is present and gates only the UNet on
+# init_from_teacher, so on a visual policy the flag reads false -> encoder only, true -> encoder +
+# UNet. This arm is the faithful translation of R4: maze had no encoder, so its "scratch init" only
+# ever meant the UNet. Copying nothing would be R4 plus a handicap the maze never had -- with
+# distill_anchor_weight at its default 0 there is no denoising term, so two ResNet-18s would have to
+# be learned from the distillation loss alone.
+# Pair with run_distill_magnitude_measured.yaml, which is this file with the flag flipped.
+#
+# Inherits real_robot/cmd_labels/run_ebm_visual_cmd wholesale -- both cameras, crop 108x144, horizon 16,
+# batch 128, lr 1e-4 cosine with 500-step warmup, EMA, AMP, DDIM 10/100, drop_n_last_frames 7.
+#
+# OBSERVATION COVERAGE: teacher_rollout generates x_t from noise and takes only the CONDITIONING
+# from each batch, so `dataset_root` is exactly where the student is supervised. Both demo sets are
+# listed because the teacher was finetuned on both. Keep it a LIST -- a DICT flips train.py's
+# `finetune` switch and silently disables distillation (compute_loss: `distilling = tune_batch is None`).
+#
+# WHAT IS LOGGED: distill_anchor_weight 0 means `loss_mse` stays at its -1 sentinel and
+# `loss_distill` is the only real scalar. eval_freq MUST stay 0 (get_env registers gmm, maze2d and
+# robosuite only). So this run is blind for its whole duration -- check loss_distill early against
+# the product run's curve rather than waiting 200k steps.
+defaults:
+  - /policy/real_robot/cmd_labels/run_ebm_visual_cmd
+  - _self_
+
+config_name: null           # filled by run_job.py
+
+dataset_root:
+  - data/real_robot/cup_multi_shelf_cmd.hdf5       # 297 base demos, cmd/joint_pos
+  - data/real_robot/cup_shifted_middle_cmd.hdf5    # 119 shifted-cup demos, cmd/joint_pos
+
+# The CMD teacher: output of run_dp_visual_demos_cmd.yaml at step 020000 -- NOT `last`, unlike
+# the measured arm. Same checkpoint run_distill_product_cmd.yaml distils, so the magnitude and
+# product CMD students are directly comparable.
+teacher_policy_path: 'data/real_robot/finetune/2026.11.26/20.29.06_real_robot_diffusion_demos120_cmd/checkpoints/020000/pretrained_model'
+init_from_teacher: true      # encoder + UNet; the ONLY difference from the sibling config
+
+hydra:
+  run:
+    dir: data/real_robot/distill/${now:%Y.%m.%d}/${hydra.job.name}
+  job:
+    name: ${now:%H.%M.%S}_${env.name}_distill_magnitude_dpinit_ft_cmd
+
+wandb:
+  project: "real-robot-distill"
+
+training:
+  offline_steps: 200000      # half the 400k pretrain, matching run_distill_product_measured
+  save_freq: 20000           # 10 checkpoints
+
+policy:
+  energy_mode: magnitude
+  distill_sampler: teacher_rollout
+  distill_target: teacher_eps
+  # The contrastive term belongs to the ordinary loss, i.e. to the anchor, and the anchor is off.
+  # Matches R4, which had supervise_energy_landscape false.
+  supervise_energy_landscape: false
+  energy_landscape_loss_weight: 0.0

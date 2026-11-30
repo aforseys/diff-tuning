@@ -1,0 +1,70 @@
+# @package _global_
+# R7: magnitude energy, initialized from the DP, distilled on teacher-rollout states.
+#
+# Completes the 2x2 over {parameterization} x {init} at teacher_rollout/teacher_eps:
+#   R1 product   + DP init      R2 product   + scratch
+#   R7 magnitude + DP init      R4 magnitude + scratch   <- this file is R4 with one key flipped
+#
+# THE QUESTION: the sparse finetune suite picked magnitude, so magnitude is what the robot gets.
+# Magnitude students are trained from scratch because a DP weight copy does not transfer the
+# teacher's field. Linearize the copied net at the init as out ~ A x, with out = eps_teacher:
+#   product    eps_hat = 0.5 (out + J^T x) = A x = out for symmetric A -- A's gain CANCELS, so the
+#              copy reproduces the teacher at every timestep.
+#   magnitude  eps_hat = 2 J^T out = 2 A^T A x. For A = cI that is 2c^2 x against a target of c x.
+# Scaling the copied weights by lambda gives lambda^2 = 1/(2c) for magnitude, and c is the denoiser's
+# local gain, which varies with t -- no single lambda works. This is about the DEGREE of eps_hat in
+# the net output (linear vs quadratic), NOT about product's 0.5: any constant k in E = k*sum(out^2)
+# leaves lambda^2 = 1/(2kc), still t-dependent.
+#
+# So the initial field is wrong here by construction. What is being tested is whether the UNet's
+# learned FEATURES still buy faster convergence than a random init despite that.
+#
+# Read it against R4 (identical but scratch) on loss_distill and eval.field_match: if R7's curve sits
+# below R4's early and they meet by 100k, DP init is a free speed-up; if R7 starts worse and stays
+# worse, the wrong initial field costs more than the features are worth.
+#
+# CAVEAT for the robot read-across: maze is state-only, so the only thing transferring here is UNet
+# features, and a negative result does NOT rule out encoder transfer on the robot. train.py now
+# copies rgb_encoder whenever a teacher is present and gates only the UNet on init_from_teacher, so
+# the robot pair run_distill_magnitude_measured{,_dpinit} asks this same UNet question with the
+# encoder held fixed in both arms. This file is the cheaper, faster-reading version of it.
+#
+# Inherits everything from maze/pretrain/maze_sparse_ebm -- 100k steps, lr 1e-4 cosine with 500-step warmup, batch 256,
+# save_freq/eval_freq 5000, horizon 64, num_inference_steps 10. Only the keys below differ, so
+# the arms stay comparable by construction.
+defaults:
+  - /policy/maze/pretrain/maze_sparse_ebm
+  - _self_
+
+config_name: null   # filled by run_job.py
+
+hydra:
+  run:
+    dir: data/maze2d_dp/sparse/gc/distill/${now:%Y.%m.%d}/${hydra.job.name}
+  job:
+    name: ${now:%H.%M.%S}_${env.name}_r7_magnitude_dp_rollout
+
+wandb:
+  project: maze-distill
+
+eval:
+  # Per-timestep field match against the teacher, logged beside the rollout metrics.
+  # Declared (not left to .get defaults) so they can be overridden without hydra's +key syntax.
+  field_match: data/maze2d-sparse-v3.hdf5
+  field_match_n: 256     # probe windows, and the sampling batch for the two path probes
+  field_match_seed: 0
+
+teacher_policy_path: 'data/maze2d_dp/sparse/gc/train/dp_sparse_gc/pretrained_model'
+init_from_teacher: true    # the only difference from R4
+
+policy:
+  energy_mode: magnitude
+  distill_sampler: teacher_rollout
+  distill_target: teacher_eps
+  supervise_energy_landscape: false
+  energy_landscape_loss_weight: 0.0
+
+training:
+  # Not set by the inherited config, so it would default to 3 (configs/default.yaml). The LLsub
+  # triple must cover 1 main + this many workers.
+  num_workers: 8

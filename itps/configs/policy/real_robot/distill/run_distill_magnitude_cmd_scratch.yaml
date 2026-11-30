@@ -1,0 +1,83 @@
+# @package _global_
+# COPY-NOTHING CONTROL: magnitude student, teacher used only for distillation targets -- no weights
+# transferred at all, so both ResNet-18s and the UNet start random. Third arm of
+# real_robot_distill_magnitude.sh, against encoder-only and encoder+UNet.
+#
+# This is the arm that depends on NO claim made about initialization and on no change to train.py's
+# copy block, so it is the insurance: if encoder transfer is somehow wrong here, this one is
+# unaffected. It is also the hardest ask -- with distill_anchor_weight at its default 0 there is no
+# denoising term, so the whole perception stack is learned from the distillation loss alone.
+#
+# WHY SCRATCH INIT IS FORCED HERE, not a preference: a DP weight copy does not transfer the
+# teacher's field under magnitude. Linearize the copied net as out ~ A x with out = eps_teacher:
+#   product    eps_hat = 0.5 (out + J^T x) = A x = out for symmetric A -- A's gain CANCELS.
+#   magnitude  eps_hat = 2 J^T out = 2 A^T A x; for A = cI that is 2c^2 x against a target of c x,
+#              so a weight rescale lambda would need lambda^2 = 1/(2c), and c (the denoiser's local
+#              gain) varies with t. No single lambda works.
+# This is about the DEGREE of eps_hat in the net output, not about product's 0.5 constant.
+#
+# WHY BOTH FLAGS ARE FALSE: train.py copies rgb_encoder whenever a teacher is present and gates only
+# the UNet on init_from_teacher, so init_from_teacher: false alone would still transfer the encoder.
+# init_encoder_from_teacher: false is the explicit opt-out that makes this a true copy-nothing run.
+# The key defaults to true and no other config sets it, so adding it changes nothing elsewhere.
+#
+# Inherits real_robot/cmd_labels/run_ebm_visual_cmd wholesale -- both cameras, crop 108x144, horizon 16,
+# batch 128, lr 1e-4 cosine with 500-step warmup, EMA, AMP, DDIM 10/100, drop_n_last_frames 7.
+#
+# OBSERVATION COVERAGE: teacher_rollout generates x_t from noise and takes only the CONDITIONING
+# from each batch, so `dataset_root` is exactly where the student is supervised. Both demo sets are
+# listed because the teacher was finetuned on both. Keep it a LIST -- a DICT flips train.py's
+# `finetune` switch and silently disables distillation (compute_loss: `distilling = tune_batch is None`).
+#
+# WHAT IS LOGGED: distill_anchor_weight 0 means `loss_mse` stays at its -1 sentinel and
+# `loss_distill` is the only real scalar. eval_freq MUST stay 0 (get_env registers gmm, maze2d and
+# robosuite only). So this run is blind for its whole duration -- check loss_distill early against
+# the product run's curve rather than waiting 200k steps.
+defaults:
+  - /policy/real_robot/cmd_labels/run_ebm_visual_cmd
+  - _self_
+
+config_name: null           # filled by run_job.py
+
+dataset_root:
+  - data/real_robot/cup_multi_shelf_cmd.hdf5       # 297 base demos, cmd/joint_pos
+  - data/real_robot/cup_shifted_middle_cmd.hdf5    # 119 shifted-cup demos, cmd/joint_pos
+
+# The CMD teacher: output of run_dp_visual_demos_cmd.yaml at step 020000 -- NOT `last`, unlike
+# the measured arm. Same checkpoint run_distill_product_cmd.yaml distils, so the magnitude and
+# product CMD students are directly comparable.
+teacher_policy_path: 'data/real_robot/finetune/2026.11.26/20.29.06_real_robot_diffusion_demos120_cmd/checkpoints/020000/pretrained_model'
+init_from_teacher: false          # UNet random
+init_encoder_from_teacher: false  # encoder random too -- the copy-nothing control
+
+hydra:
+  run:
+    dir: data/real_robot/distill/${now:%Y.%m.%d}/${hydra.job.name}
+  job:
+    name: ${now:%H.%M.%S}_${env.name}_distill_magnitude_scratch_ft_cmd
+
+wandb:
+  project: "real-robot-distill"
+
+training:
+  # 400k, NOT the 200k the two warm-start arms use. The 200k distill budget is defined as "half the
+  # 400k pretrain" precisely because a warm start halves the work; this arm has no warm start, so it
+  # gets the full from-scratch budget that run_ebm_visual.yaml uses for exactly the same job
+  # (learning two ResNet-18s on this data from random init).
+  #
+  # CONSEQUENCE FOR READING IT: the cosine schedule is sized by offline_steps
+  # (train.py: num_training_steps=cfg.training.offline_steps), so at any given step this arm sits at
+  # a different LR than the 200k arms and its loss_distill is NOT comparable to theirs mid-run.
+  # Judge this arm on its FINAL loss against their final losses; judge the two 200k arms against each
+  # other on their curves. ~16-24 h, so it will not finish with them -- that is fine, it is insurance.
+  offline_steps: 400000
+  save_freq: 40000           # 10 checkpoints, as in run_ebm_visual.yaml
+
+policy:
+  energy_mode: magnitude
+  distill_sampler: teacher_rollout
+  distill_target: teacher_eps
+  # The contrastive term belongs to the ordinary loss, i.e. to the anchor, and the anchor is off.
+  # Matches R4, which had supervise_energy_landscape false.
+  supervise_energy_landscape: false
+  energy_landscape_loss_weight: 0.0
