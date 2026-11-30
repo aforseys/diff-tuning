@@ -7,7 +7,7 @@ For each observation in an obs file:
   1. Sample `--n-samples` candidate trajectories from the ORIGINAL
      (pre-fine-tune) policy.
   2. Score each candidate under one or more maze preference metrics
-     (collision_rate, center_rate, bottom_half_rate, obs_goal_dist,
+     (collision_rate, center_rate, bottom_half_rate, bottom_depth_rate, obs_goal_dist,
      finetune_goal_dist).
   3. Compute the energy of each candidate under the FINE-TUNED policy (or under
      the pretrained one, with --score-with pretrained, for the pre-fine-tune
@@ -261,7 +261,7 @@ def main():
     parser.add_argument("--metrics", nargs="+", required=True,
                         help="Metric(s) to check energy ranking against, e.g. "
                              "'--metrics collision_rate' or '--metrics collision_rate "
-                             "center_rate bottom_half_rate obs_goal_dist finetune_goal_dist'")
+                             "center_rate bottom_half_rate bottom_depth_rate obs_goal_dist finetune_goal_dist'")
     parser.add_argument("--energy-timesteps", type=int, nargs="+", default=[0],
                         help="Train-timestep indices (0..num_train_timesteps-1) of the energy "
                              "landscapes to score candidates in (default: 0). These are TRAIN "
@@ -306,7 +306,7 @@ def main():
                               "as ties instead of graded (default 0.0 = only exact ties). Set "
                               "this to a metric's training-time score threshold (see "
                               "DEFAULT_SCORE_THRESHOLDS in maze_scoring.py, e.g. 0.3 for "
-                              "center_rate/bottom_half_rate/obs_goal_dist/finetune_goal_dist, "
+                              "center_rate/bottom_half_rate/bottom_depth_rate/obs_goal_dist/finetune_goal_dist, "
                               "0.9 for collision_rate) to check win rate only on pairs at least "
                               "that far apart -- i.e. pairs the model would actually have been "
                               "trained to discriminate.")

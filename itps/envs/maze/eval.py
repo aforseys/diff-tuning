@@ -18,6 +18,7 @@ from itps.envs.maze.maze_scoring import (
     check_maze_collision,
     score_center,
     score_bottom_half,
+    score_bottom_depth,
     score_goal_dist,
     score_goal_progress,
     score_metric,
@@ -146,6 +147,9 @@ def _eval_maze(policy, cfg, split):
                 per_obs[m] = scores.reshape(N_obs, n_samples).mean(axis=1).tolist()
             elif m == 'bottom_half_rate':
                 scores = score_bottom_half(traj, maze)  # (N_obs*n_samples,)
+                per_obs[m] = scores.reshape(N_obs, n_samples).mean(axis=1).tolist()
+            elif m == 'bottom_depth_rate':
+                scores = score_bottom_depth(traj, maze)  # (N_obs*n_samples,)
                 per_obs[m] = scores.reshape(N_obs, n_samples).mean(axis=1).tolist()
 
             else:

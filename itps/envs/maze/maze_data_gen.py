@@ -12,6 +12,7 @@ from itps.envs.maze.maze_maps import MAZE_MAPS
 from itps.envs.maze.maze_scoring import (
     score_center,
     score_bottom_half,
+    score_bottom_depth,
     score_goal_progress,
     score_goal_dist_relative,
     DEFAULT_SCORE_THRESHOLDS,
@@ -318,6 +319,11 @@ def extract_preference_pairs(loadpath, savepath, maze_type='large', score_thresh
         elif metric == 'bottom_half_rate':
             xy_traj = np.array([[maze_env.gui2xy(p) for p in traj] for traj in trial["pred_traj"]])
             scores = score_bottom_half(xy_traj, maze_env.maze)
+            samples = np.asarray(trial["pred_traj"], dtype=float)
+            guide = None
+        elif metric == 'bottom_depth_rate':
+            xy_traj = np.array([[maze_env.gui2xy(p) for p in traj] for traj in trial["pred_traj"]])
+            scores = score_bottom_depth(xy_traj, maze_env.maze)
             samples = np.asarray(trial["pred_traj"], dtype=float)
             guide = None
         elif metric == 'obs_goal_dist':
@@ -760,7 +766,7 @@ if __name__ == "__main__":
     parser.add_argument('--score-threshold', type=float, default=None, help="Score threshold for preference pairs (default: metric-specific)")
     parser.add_argument('--metric', type=str, default='similarity_score',
                         help="One of: similarity_score, endpoint_distance, collision_rate, "
-                             "center_rate, bottom_half_rate, obs_goal_dist, finetune_goal_dist, "
+                             "center_rate, bottom_half_rate, bottom_depth_rate, obs_goal_dist, finetune_goal_dist, "
                              "finetune_goal_dist_relative")
     parser.add_argument('--viz-pref', action='store_true', help="Visualize preference pairs during generation")
     parser.add_argument('--prefix', type=str, default=None, help="Optional prefix to prepend to output filenames")

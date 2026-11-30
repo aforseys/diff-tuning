@@ -74,6 +74,29 @@ def score_bottom_half(xy_traj, maze):
     return (xy_traj[:, :, 0] > x_mid).astype(float).mean(axis=1)
 
 
+def score_bottom_depth(xy_traj, maze):
+    """
+    Continuous bottom preference -- mean normalized row position over all trajectory
+    steps, 0 at the top row and 1 at the bottom. Higher is better.
+
+    `score_bottom_half` is the thresholded version of this, and it saturates in both
+    directions: two trajectories that both hover just past x_mid tie at 1.0 even if one
+    reaches the bottom row, while two that straddle x_mid by a hair score 1.0 and 0.0.
+    Grading depth makes the score difference proportional to the actual difference in
+    position, so "farther down, for longer" is rewarded monotonically.
+
+    Its score differences therefore are not on the same scale as `score_bottom_half`'s
+    and the preference threshold needs recalibrating -- `extract_preference_pairs`
+    prints the number of pairs it minted, which is the number to tune against.
+
+    xy_traj: (batch, steps, 2) numpy array in maze coordinate space
+    maze: 2D boolean array (used only for its shape)
+    Returns: (batch,) float array
+    """
+    rows, _ = maze.shape
+    return np.clip(xy_traj[:, :, 0] / (rows - 1), 0.0, 1.0).mean(axis=1)
+
+
 def score_goal_dist(xy_traj, goal):
     """
     Distance from trajectory endpoint to a goal. Lower is better — callers
@@ -162,6 +185,10 @@ DEFAULT_SCORE_THRESHOLDS = {
     'collision_rate': 0.9,
     'center_rate': 0.3,
     'bottom_half_rate': 0.3,
+    # Started at `bottom_half_rate`'s 0.3 as a neutral default -- the graded score is on
+    # a different scale, so calibrate against the pair count `extract_preference_pairs`
+    # prints rather than assuming 0.3 transfers.
+    'bottom_depth_rate': 0.3,
     'obs_goal_dist': 0.3,
     'finetune_goal_dist': 0.3,
     # Same 0.3 as `endpoint_distance`, whose formula this metric reuses -- but note
@@ -190,6 +217,8 @@ def score_metric(metric, xy_traj, maze, start=None, obs_goal=None, fixed_goal=No
         return score_center(xy_traj, maze)
     elif metric == 'bottom_half_rate':
         return score_bottom_half(xy_traj, maze)
+    elif metric == 'bottom_depth_rate':
+        return score_bottom_depth(xy_traj, maze)
     elif metric == 'obs_goal_dist':
         assert obs_goal is not None, \
             "'obs_goal_dist' requires a goal-conditioned obs file (x,y,goal_x,goal_y)"
