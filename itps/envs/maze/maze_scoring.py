@@ -183,12 +183,13 @@ DEFAULT_SCORE_THRESHOLDS = {
     'similarity_score': 0.5,
     'endpoint_distance': 0.3,
     'collision_rate': 0.9,
-    'center_rate': 0.3,
+    # 0.2, not the 0.3 the other rates use: center scores cluster tightly, and 0.3 minted
+    # only 22 train / 12 test pairs on sparse against 376 / 480 at 0.2 (2026-11-29).
+    'center_rate': 0.2,
     'bottom_half_rate': 0.3,
-    # Started at `bottom_half_rate`'s 0.3 as a neutral default -- the graded score is on
-    # a different scale, so calibrate against the pair count `extract_preference_pairs`
-    # prints rather than assuming 0.3 transfers.
-    'bottom_depth_rate': 0.3,
+    # The graded depth score is on a different scale from `bottom_half_rate`; 0.25 is what
+    # the sparse pairs were generated with (366 train / 354 test, 2026-11-29).
+    'bottom_depth_rate': 0.25,
     'obs_goal_dist': 0.3,
     'finetune_goal_dist': 0.3,
     # Same 0.3 as `endpoint_distance`, whose formula this metric reuses -- but note
