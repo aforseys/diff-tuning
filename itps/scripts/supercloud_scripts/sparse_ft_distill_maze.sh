@@ -29,7 +29,7 @@
 # The distill anchor adds ~10 no-grad teacher forwards per step, so these are slower than the
 # denoising-anchor runs -- still minutes at 500 steps. Confirm the teacher is present;
 # make_policy fails late if not:
-#   ls -d data/maze2d_dp/sparse/gc/train/2026.10.15/23.08.49_maze2d_diffusion/checkpoints/last
+#   ls -d data/maze2d_dp/sparse/gc/train/dp_sparse_gc/pretrained_model
 
 source /etc/profile
 module load conda/Python-ML-2026a-pytorch

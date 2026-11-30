@@ -42,7 +42,7 @@ pretrained_policy_path: 'data/maze2d_dp/sparse/gc/distill/2026.11.24/01.57.08_ma
 # eps_hat onto its eps at teacher-rollout states.
 # NOTE train.py copies the teacher's normalisers onto the student whenever this is set;
 # here that is a no-op, since distillation already copied them teacher->student.
-teacher_policy_path: 'data/maze2d_dp/sparse/gc/train/2026.10.15/23.08.49_maze2d_diffusion/checkpoints/last/pretrained_model'
+teacher_policy_path: 'data/maze2d_dp/sparse/gc/train/dp_sparse_gc/pretrained_model'
 
 wandb:
   enable: true
