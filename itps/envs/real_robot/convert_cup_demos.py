@@ -41,7 +41,7 @@ GRID_TOL_S = 0.03  # on-clock frames are within 20 ms of their tick; event frame
 DEFAULT_DEMOS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../data/cup_multi_shelf/demos")
 
 
-def grid_indices(t: np.ndarray) -> np.ndarray:
+def grid_indices(t: np.ndarray, tol: float = GRID_TOL_S) -> np.ndarray:
     """Indices of the frames nearest each 10 Hz tick from the first frame to the last."""
     rel = t - t[0]
     n_ticks = int(np.floor(rel[-1] * FPS + 0.5)) + 1
@@ -49,20 +49,20 @@ def grid_indices(t: np.ndarray) -> np.ndarray:
     idx = np.abs(rel[None, :] - ticks[:, None]).argmin(axis=1)
     err = np.abs(rel[idx] - ticks)
     # The last tick may fall past the final on-clock frame; drop it rather than fail.
-    if err[-1] > GRID_TOL_S:
+    if err[-1] > tol:
         idx, err = idx[:-1], err[:-1]
-    if (err > GRID_TOL_S).any():
-        bad = int(np.argmax(err > GRID_TOL_S))
-        raise ValueError(f"no frame within {GRID_TOL_S}s of tick {bad} ({ticks[bad]:.1f}s): gap in recording")
+    if (err > tol).any():
+        bad = int(np.argmax(err > tol))
+        raise ValueError(f"no frame within {tol}s of tick {bad} ({ticks[bad]:.1f}s): gap in recording")
     if (np.diff(idx) <= 0).any():
         raise ValueError("two ticks mapped to the same frame")
     return idx
 
 
 def convert_one(args):
-    path, cameras = args
+    path, cameras, tol = args
     with h5py.File(path, "r") as f:
-        idx = grid_indices(f["timestamps"][:])
+        idx = grid_indices(f["timestamps"][:], tol)
         out = {
             "joint_pos": f["proprioception/joint_positions"][:][idx],
             "gripper_width": f["proprioception/gripper_width"][:][idx],
@@ -85,7 +85,7 @@ def convert_one(args):
     return out
 
 
-def select_files(demos_dir, start, end, max_demos):
+def select_files(demos_dir, start, end, max_demos, tol=GRID_TOL_S):
     """Complete demos matching start/end, minus those whose timing can't be put on the 10 Hz grid.
 
     Returns (files, skipped) with skipped = [(path, reason)]. Skipping is deliberate: 3 of the 300 complete
@@ -102,7 +102,7 @@ def select_files(demos_dir, start, end, max_demos):
             if (start and f.attrs["start"] != start) or (end and f.attrs["end"] != end):
                 continue
             try:
-                grid_indices(f["timestamps"][:])
+                grid_indices(f["timestamps"][:], tol)
             except ValueError as e:
                 skipped.append((path, str(e)))
                 continue
@@ -119,9 +119,12 @@ def main():
     parser.add_argument("--end", default=None, help="only demos with this end (shelf), e.g. e1")
     parser.add_argument("--max_demos", type=int, default=None)
     parser.add_argument("--workers", type=int, default=8)
+    parser.add_argument("--grid_tol", type=float, default=GRID_TOL_S,
+                        help="seconds a kept frame may be off its 10 Hz tick (reach: 0.035; its gripper commands delay "
+                             "one frame 30-34 ms at grasp/release in 19 of 420 demos)")
     args = parser.parse_args()
 
-    files, skipped = select_files(args.demos_dir, args.start, args.end, args.max_demos)
+    files, skipped = select_files(args.demos_dir, args.start, args.end, args.max_demos, args.grid_tol)
     for path, reason in skipped:
         print(f"skipping {os.path.basename(path)}: {reason}")
     if not files:
@@ -137,9 +140,10 @@ def main():
         out.attrs["cameras"] = ",".join(args.cameras)
         out.attrs["image_hw"] = POLICY_HW
         out.attrs["fps"] = FPS
+        out.attrs["grid_tol_s"] = args.grid_tol
         out.attrs["image_format"] = "RGB (true colour; decoded with image_pipeline.decode_recorded)"
         data = out.create_group("data")
-        for i, demo in enumerate(pool.imap(convert_one, [(p, args.cameras) for p in files])):
+        for i, demo in enumerate(pool.imap(convert_one, [(p, args.cameras, args.grid_tol) for p in files])):
             if phase_names is None:
                 phase_names = demo["phase_names"]
             assert demo["phase_names"] == phase_names, "phase names differ between demos"
