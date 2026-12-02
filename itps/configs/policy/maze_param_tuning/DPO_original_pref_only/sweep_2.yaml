@@ -3,7 +3,7 @@
 # diffusion policy, preference pairs pooled as the base dataset. Expand with:
 #   python scripts/generate_configs.py --config configs/policy/maze_param_tuning/DPO_original_pref_only/sweep_2.yaml \
 #       --out_dir configs/policy/maze_param_tuning/DPO_original_pref_only/sweep_2/
-# 3 lr x 2 batch_size x 3 offline_steps x 2 train_only_FiLM x 3 B = 108 runs.
+# 3 lr x 2 batch_size x 4 offline_steps x 2 train_only_FiLM x 3 B = 144 runs.
 #
 # WHY A SECOND SWEEP -- sweep_1 tuned reverse DPO on the WRONG DATA for the final comparison.
 # It used the Oct 20 `large_dp` pairs, but both final arms (maze_seeded/maze_dpo_forward_pref_only_seeded
@@ -16,15 +16,17 @@
 # anchor set than forward. 62 here makes the three methods the same experiment.
 #
 # GRID -- centred on sweep_1's winner (2000 steps, lr 1e-4, batch 64, B 2000):
-#   * offline_steps extends DOWNWARD: 2000 was sweep_1's bottom edge and won, and smaller was better
-#     for the other two methods. 2000 stays as the top, since sweep_1 already showed the optimum is <= 2000.
+#   * offline_steps extends DOWNWARD (2000 was sweep_1's bottom edge and won) AND back UP to 5000.
+#     The upper end was reinstated on 2026-12-02: re-picking forward DPO's best from its sweep_2 gave
+#     run_325 at offline_steps 5000, so "sweep_1 showed the optimum is <= 2000" no longer holds --
+#     that conclusion came from the discarded old-pairs sweep.
 #   * B keeps 2000 interior.
 #   * lr is capped at 1e-4, which was sweep_1's TOP edge and won. This is a deliberate choice: if 1e-4
 #     wins again, the ceiling is still binding and the range has to open upward. For reference, GMM's
 #     reverse-DPO winner was lr 1e-3 (gmm_seeded/gmm_dpo_original_pref_only_seeded.yaml).
 sweep:
   training:
-    offline_steps: [500, 1000, 2000]
+    offline_steps: [500, 1000, 2000, 5000]
     lr: [1.0e-4, 1.0e-5, 1.0e-6]
     batch_size: [32, 64]      # 100 pairs -> 200 anchors at drop_n_last_frames 62, so keep under 200
     train_only_FiLM: [true, false]
@@ -62,9 +64,13 @@ device: "cuda"  # cpu
 
 training:
   online_steps: 0
-  # eval_freq must DIVIDE every offline_steps (eval fires on step+1 % eval_freq). At sweep_1's 2000
-  # the 500- and 1000-step cells would never evaluate and could not be selected at all.
-  eval_freq: 50
+  # eval_freq must DIVIDE every offline_steps (eval fires on step+1, so the trigger sees
+  # 1..offline_steps). 500 divides 500/1000/2000/5000, giving 1/2/4/10 evals -- every cell still
+  # gets its FINAL-step eval, which is what selection reads, but the 500-step cells get only that
+  # one point and no curve. Cadence is results-neutral: envs/maze/eval.py evaluates inside
+  # seeded_context, which restores the caller's RNG state on exit, so training is bit-identical
+  # at any eval_freq.
+  eval_freq: 500
   log_freq: 50
   save_freq: 50
   save_checkpoint: false
