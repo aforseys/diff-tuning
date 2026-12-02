@@ -1,3 +1,4 @@
+# @package _global_
 # R7 TWIN of maze_sparse_ft_distill/run_r4_magnitude_center.yaml. Byte-identical to it except the
 # base checkpoint and the run name, so this isolates ONE variable: the distilled student's INIT.
 #   R4 = magnitude, teacher_rollout/teacher_eps, SCRATCH init   (init_from_teacher: false)
@@ -10,7 +11,6 @@
 # DP-init base, so the init axis is untested on the finetuning side. R7 distilled as well or better
 # and is about to become the base of the final sparse runs; this is the 2-run check that it also
 # FINETUNES at least as well. Compare against sparse_ftda_r4_magnitude_center in the same project.
-# @package _global_
 # Sparse-maze preference finetuning of the R4 distilled student (MAGNITUDE).
 #
 # THE QUESTION: on large maze, a product distilled base floors at 5-10% collision under preference
