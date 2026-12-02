@@ -64,7 +64,7 @@ wandb:
   project: "real-robot-distill"
 
 training:
-  offline_steps: 200000      # half the 400k pretrain, matching run_distill_product_measured
+  offline_steps: 200000      # half the 400k pretrain, matching run_distill_product_cmd
   save_freq: 20000           # 10 checkpoints
 
 policy:

@@ -24,6 +24,7 @@ env_type: sparse
 
 # No `base` entry: the winners and losers are pooled into the base dataset, so the denoising
 # anchor uses only the finetuning samples. Pairs: bottom_depth_rate at --score-threshold 0.25
+# (pre-free-row-normalizer units; the same bar reads 1/3 today)
 # (366 train / 354 test). The threshold is NOT recorded in the filename -- it is recorded here.
 dataset_root:
   pos: 'data/maze_comparisons/sparse_bottom_depth_rate_train_maze_20261129_220752_shuffled_winners.npz'
@@ -91,8 +92,10 @@ eval:
   test_obs: data/maze_obs/set_obs_gc_40_min5_max7_seed0_20260430_031349_test
 
   pref_metric: bottom_depth_rate
-  # true -> DEFAULT_SCORE_THRESHOLDS['bottom_depth_rate'] = 0.25, which is exactly the
-  # --score-threshold these pairs were minted at, so no test pair is discarded as a tie and the
+  # true -> DEFAULT_SCORE_THRESHOLDS['bottom_depth_rate'] = 1/3. These pairs were minted at
+  # --score-threshold 0.25, which was the same bar before score_bottom_depth switched to the
+  # free-row normalizer (x 4/3); it still gates exactly the same comparisons, as the rescale is
+  # monotone affine. So no test pair is discarded as a tie and the
   # win rate is scored on comparisons of the same difficulty the model was trained on.
   default_tie_tol: true
   pref_test_set:
