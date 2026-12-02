@@ -57,18 +57,57 @@ def gradient_arrows(x, y, energy, lim, stride):
     return pts, d, np.linalg.norm(d, axis=1), stride * float(xs[1] - xs[0])
 
 
-def quiver_on(ax, arrows, args, color):
-    """color: a matplotlib color, or "mag" to color by |grad E| with the cool colormap."""
+def arrow_shape(mag, args):
+    """
+    Map |grad E| to a drawn length fraction and a colour value, both in [0, 1].
+
+    Plain proportionality (the original behaviour, --arrow-gamma 1 --arrow-min 0) is unreadable
+    when the field is skewed: the fine-tuned t=0 map runs |grad E| in [0.011, 9.0], so the single
+    steepest arrow sets the scale and ~95% of the field draws shorter than its own arrowhead.
+
+    Two independent corrections, so they can be tuned separately:
+      --arrow-gamma g  compresses the dynamic range as (m/m_max)**g. g < 1 lifts the small
+                       arrows toward the big ones; g = 1 is honest proportionality.
+      --arrow-min f    floors every arrow at f of the longest, so nothing vanishes.
+    Both are monotone in |grad E|, so a longer arrow still means a steeper gradient -- the
+    ordering the figure claims is preserved, only the contrast changes.
+
+    The returned colour value is the SAME gamma-shaped quantity that sets the length, so colour
+    and length never disagree about which arrow is steeper.
+    """
+    m = mag / max(mag.max(), 1e-12)
+    shaped = m ** args.arrow_gamma
+    return args.arrow_min + (1.0 - args.arrow_min) * shaped, shaped
+
+
+def quiver_on(ax, arrows, args, color, cmap=None):
+    """color: a matplotlib color, or "mag" to color by |grad E| with `cmap`."""
     pts, d, mag, cell = arrows
-    # Longest arrow = one arrow spacing; the rest keep their relative |grad E|.
-    d = d * cell / max(mag.max(), 1e-12)
+    frac, shade = arrow_shape(mag, args)
+    if args.head_fixed:
+        # matplotlib shrinks an arrowhead whenever the arrow is shorter than one head length
+        # (quiver's `minshaft`, default 1), so with a plain length floor the small arrows end up
+        # with small heads -- the heads stop being comparable and the figure reads as "big arrow,
+        # big head" twice over. Here every arrow is instead floored at exactly one head length, so
+        # no head is ever scaled: EVERY arrow carries the same large head and only the SHAFT grows
+        # or shrinks inside its grid slot, which is the thing magnitude is supposed to encode.
+        # headlength is in units of shaft width, and width is a fraction of the axis width, so the
+        # head in data units is width * headlength * (axis span).
+        head_data = args.arrow_width * (args.head_scale * 4.0) * (args.lim[1] - args.lim[0])
+        floor = min(1.0, 1.02 * head_data / max(cell * args.arrow_len, 1e-12))
+        frac = floor + (1.0 - floor) * (frac - args.arrow_min) / max(1.0 - args.arrow_min, 1e-12)
+    # Direction only; arrow_shape supplies the length, and --arrow-len scales the longest arrow
+    # in units of the arrow spacing (1.0 = exactly one spacing, the original convention).
+    unit = d / np.maximum(np.linalg.norm(d, axis=1, keepdims=True), 1e-12)
+    d = unit * (cell * args.arrow_len * frac)[:, None]
     # Heads scale with the shaft, so without --head-scale a near-zero arrow is all head and reads
     # as a dot. Keep them slim.
     kw = dict(pivot="mid", angles="xy", scale_units="xy", scale=1, width=args.arrow_width,
               headwidth=args.head_scale * 3.0, headlength=args.head_scale * 4.0,
               headaxislength=args.head_scale * 3.5)
     if color == "mag":
-        ax.quiver(pts[:, 0], pts[:, 1], d[:, 0], d[:, 1], mag, cmap="cool", **kw)
+        ax.quiver(pts[:, 0], pts[:, 1], d[:, 0], d[:, 1], shade,
+                  cmap=cmap if cmap is not None else "cool", clim=(0.0, 1.0), **kw)
     else:
         ax.quiver(pts[:, 0], pts[:, 1], d[:, 0], d[:, 1], color=color, **kw)
 
@@ -90,7 +129,7 @@ def draw(fig, rect, x, y, z, cmap, args, arrows=None):
         ax.contour(x, y, z, levels=args.levels, colors="k", linewidths=args.line_width,
                    alpha=args.line_alpha)
     if arrows is not None:
-        quiver_on(ax, arrows, args, args.arrow_color)
+        quiver_on(ax, arrows, args, args.arrow_color, cmap)
     return ax
 
 
@@ -117,6 +156,19 @@ def main():
     p.add_argument("--arrow-color", default="0.15",
                    help='any matplotlib color, or "mag" to color by |grad E| with the cool colormap')
     p.add_argument("--arrow-width", type=float, default=0.0035, help="shaft width (fraction of axis width)")
+    p.add_argument("--arrow-len", type=float, default=1.0,
+                   help="length of the LONGEST arrow in units of the arrow spacing (1.0 = one "
+                        "spacing, the original convention; >1 overlaps unless --arrow-stride rises)")
+    p.add_argument("--arrow-gamma", type=float, default=1.0,
+                   help="exponent on the normalized |grad E| (1 = proportional, <1 lifts small arrows)")
+    p.add_argument("--arrow-min", type=float, default=0.0,
+                   help="shortest arrow as a fraction of the longest, so nothing vanishes")
+    p.add_argument("--head-fixed", action="store_true",
+                   help="floor every arrow at one head length so matplotlib never shrinks a head: "
+                        "all arrows get the same large head and only the shaft length varies")
+    p.add_argument("--arrow-cmap", default="match",
+                   help='colormap for --arrow-color mag; "match" uses the contour palette '
+                        "(truncated viridis_r: small |grad E| yellow, steep blue)")
     p.add_argument("--head-scale", type=float, default=0.8,
                    help="arrowhead size relative to matplotlib's default (3/4/3.5 x shaft width)")
     p.add_argument("--axes", action="store_true", help="keep the axes, ticks and frame")
@@ -127,6 +179,10 @@ def main():
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     cmap = truncated_cmap("viridis_r", 0.0, args.cmap_end)
+    # Arrows share the contour's palette so the two figures read as one system. viridis_r starts
+    # at yellow, so the SMALLEST |grad E| is yellow and the steepest is blue -- matching the
+    # contour, where the brightest yellow is the lowest energy.
+    arrow_cmap = cmap if args.arrow_cmap == "match" else plt.get_cmap(args.arrow_cmap)
     w, h = args.panel_size
 
     for title, viz_dir in (e.split("=", 1) for e in args.dirs):
@@ -151,7 +207,7 @@ def main():
             if args.arrows_only:
                 # On white, colored by |grad E| -- the front figure's fig2.
                 fig = plt.figure(figsize=(w, h))
-                quiver_on(frame(fig, [0, 0, 1, 1], args), arrows, args, "mag")
+                quiver_on(frame(fig, [0, 0, 1, 1], args), arrows, args, "mag", arrow_cmap)
                 save(fig, out_dir / f"energy_arrows_t{t:03d}_{slug}")
 
 

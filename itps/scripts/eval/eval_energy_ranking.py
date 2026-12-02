@@ -305,9 +305,11 @@ def main():
                          help="Ground-truth score pairs within this tolerance are thrown out "
                               "as ties instead of graded (default 0.0 = only exact ties). Set "
                               "this to a metric's training-time score threshold (see "
-                              "DEFAULT_SCORE_THRESHOLDS in maze_scoring.py, e.g. 0.3 for "
-                              "center_rate/bottom_half_rate/bottom_depth_rate/obs_goal_dist/finetune_goal_dist, "
-                              "0.9 for collision_rate) to check win rate only on pairs at least "
+                              "DEFAULT_SCORE_THRESHOLDS in maze_scoring.py, which carries the "
+                              "current per-metric value -- read it from there rather than "
+                              "hardcoding, since the center and depth scores were renormalized "
+                              "over free cells/rows and their thresholds rescaled with them) "
+                              "to check win rate only on pairs at least "
                               "that far apart -- i.e. pairs the model would actually have been "
                               "trained to discriminate.")
     parser.add_argument("--sampler", default="ddim", choices=["ddim", "ired"],
