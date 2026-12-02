@@ -44,20 +44,48 @@ def check_maze_collision(xy_traj, maze):
 
 def score_center(xy_traj, maze):
     """
-    Center preference — 1 minus mean normalized distance from maze center over
-    all trajectory steps. Higher is better (closer to center on average).
+    Center preference -- 1 minus the trajectory's mean distance from the maze
+    center, normalized by the farthest a trajectory can get from the center
+    WITHOUT LEAVING THE FREE SPACE. Higher is better.
+
+    Reads as: on average, how close to the center does this trajectory sit, as a
+    fraction of the way out to the most off-center cell the maze allows.
+    1.0 = parked on the center point; 0.0 = parked in the most distant free cell.
+
+    The normalizer is the max over free cells, not the corner distance
+    sqrt(x_center**2 + y_center**2) this used to divide by. Every maze here has a
+    solid wall border, so the corner is unreachable and normalizing by it left the
+    score with a floor it could never attain (0.205 on both sparse and large),
+    compressing the whole range into the top two thirds of [0, 1].
+
+    Both sparse and large give max_dist = 5.408 -- the free cell at (1, 1) -- against
+    a corner distance of 6.801, so the new score is the old one stretched by
+    6.801 / 5.408 = 1.2575 about the fixed point 1.0. That is a monotone affine map:
+    every ranking, every minted pair and every win rate is unchanged, and because the
+    factor is the same on both mazes a single rescaled
+    DEFAULT_SCORE_THRESHOLDS['center_rate'] stays exact for both.
+
+    DELIBERATELY NOT CLIPPED. A step inside a wall can exceed max_dist and score below
+    0; clamping it to [0, 1] would make the map piecewise-constant there and break the
+    exact affine equivalence above, which several suites depend on -- the pair sets used
+    by maze_sparse_ft/ and maze_sparse_ft_distill/ keep colliding trajectories
+    (the `nocoll` sets are the ones that drop them), so wall excursions really are
+    present in the scored data. An out-of-range value is also the more honest report:
+    the trajectory left the maze. Collisions are measured separately by
+    `maze_collision_steps`.
 
     xy_traj: (batch, steps, 2) numpy array in maze coordinate space
-    maze: 2D boolean array (used only for its shape)
+    maze: 2D boolean array where True = wall (shape AND free cells are both used)
     Returns: (batch,) float array
     """
     rows, cols = maze.shape
     x_center = (rows - 1) / 2.0
     y_center = (cols - 1) / 2.0
-    max_dist = np.sqrt(x_center**2 + y_center**2)
+    free_x, free_y = np.nonzero(~maze)
+    max_dist = np.sqrt((free_x - x_center) ** 2 + (free_y - y_center) ** 2).max()
     dx = xy_traj[:, :, 0] - x_center
     dy = xy_traj[:, :, 1] - y_center
-    return 1 - np.sqrt(dx**2 + dy**2).mean(axis=1) / max_dist
+    return (1 - np.sqrt(dx**2 + dy**2) / max_dist).mean(axis=1)
 
 
 def score_bottom_half(xy_traj, maze):
@@ -77,7 +105,25 @@ def score_bottom_half(xy_traj, maze):
 def score_bottom_depth(xy_traj, maze):
     """
     Continuous bottom preference -- mean normalized row position over all trajectory
-    steps, 0 at the top row and 1 at the bottom. Higher is better.
+    steps, 0 at the topmost FREE row and 1 at the bottommost. Higher is better.
+
+    Reads as: on average, how far down the maze does this trajectory sit, as a
+    percentage of the maze's traversable height.
+
+    The normalizer spans the free rows, not the full grid height (rows - 1) this used
+    to divide by. The wall border means rows 0 and `rows - 1` are unreachable, so the
+    old score could never leave [0.125, 0.875] and "100% of the way down" was not a
+    thing a policy could do. On the 9-row sparse and large mazes free rows run 1..7,
+    so this is (row - 1) / 6 against the old row / 8: the old score stretched by
+    8 / 6 = 4/3 about the fixed point 0.5. A monotone affine map, so rankings, minted
+    pairs and win rates are unchanged, and DEFAULT_SCORE_THRESHOLDS is rescaled by the
+    same factor so it gates the same comparisons.
+
+    NOT CLIPPED, for the reason given in `score_center`: a step in the wall border scores
+    just outside [0, 1], and clamping it would break the affine equivalence on the pair
+    sets that keep collisions. The old `np.clip(row / (rows - 1), 0, 1)` could never fire,
+    since row is already within [0, rows - 1], so dropping the clip changes nothing that
+    the old metric did.
 
     `score_bottom_half` is the thresholded version of this, and it saturates in both
     directions: two trajectories that both hover just past x_mid tie at 1.0 even if one
@@ -90,11 +136,12 @@ def score_bottom_depth(xy_traj, maze):
     prints the number of pairs it minted, which is the number to tune against.
 
     xy_traj: (batch, steps, 2) numpy array in maze coordinate space
-    maze: 2D boolean array (used only for its shape)
+    maze: 2D boolean array where True = wall (shape AND free rows are both used)
     Returns: (batch,) float array
     """
-    rows, _ = maze.shape
-    return np.clip(xy_traj[:, :, 0] / (rows - 1), 0.0, 1.0).mean(axis=1)
+    free_rows = np.nonzero((~maze).any(axis=1))[0]
+    top, bottom = free_rows.min(), free_rows.max()
+    return ((xy_traj[:, :, 0] - top) / (bottom - top)).mean(axis=1)
 
 
 def score_goal_dist(xy_traj, goal):
@@ -183,13 +230,21 @@ DEFAULT_SCORE_THRESHOLDS = {
     'similarity_score': 0.5,
     'endpoint_distance': 0.3,
     'collision_rate': 0.9,
-    # 0.2, not the 0.3 the other rates use: center scores cluster tightly, and 0.3 minted
-    # only 22 train / 12 test pairs on sparse against 376 / 480 at 0.2 (2026-11-29).
-    'center_rate': 0.2,
+    # Was 0.2 under the old corner-distance normalizer; `score_center` now divides by the
+    # max distance over FREE cells, which stretches every score difference by
+    # 6.801 / 5.408 = 1.2575, so the same bar is 0.2 * 1.2575. It gates exactly the
+    # comparisons 0.2 used to: the sparse pair sets on disk were minted at the old 0.2 and
+    # re-minting at this value reproduces them cell for cell. (0.2-equivalent, not 0.3: center
+    # scores cluster tightly, and the old 0.3 minted only 22 train / 12 test pairs on sparse
+    # against 376 / 480 at 0.2, 2026-11-29.)
+    'center_rate': 0.25149,
     'bottom_half_rate': 0.3,
-    # The graded depth score is on a different scale from `bottom_half_rate`; 0.25 is what
-    # the sparse pairs were generated with (366 train / 354 test, 2026-11-29).
-    'bottom_depth_rate': 0.25,
+    # The graded depth score is on a different scale from `bottom_half_rate`. Was 0.25 under
+    # the old full-grid-height normalizer; `score_bottom_depth` now spans the free rows only,
+    # stretching differences by 4/3, so the same bar is 0.25 * 4/3. The sparse pairs on disk
+    # were generated at the old 0.25 (366 train / 354 test, 2026-11-29) and re-minting at this
+    # value reproduces them.
+    'bottom_depth_rate': 0.33333,
     'obs_goal_dist': 0.3,
     'finetune_goal_dist': 0.3,
     # Same 0.3 as `endpoint_distance`, whose formula this metric reuses -- but note

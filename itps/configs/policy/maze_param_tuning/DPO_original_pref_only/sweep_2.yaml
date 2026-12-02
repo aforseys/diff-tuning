@@ -1,0 +1,185 @@
+# @package _global_
+# SECOND parameter sweep for DPO_original (traditional / reverse-KL DPO) on the large maze, plain
+# diffusion policy, preference pairs pooled as the base dataset. Expand with:
+#   python scripts/generate_configs.py --config configs/policy/maze_param_tuning/DPO_original_pref_only/sweep_2.yaml \
+#       --out_dir configs/policy/maze_param_tuning/DPO_original_pref_only/sweep_2/
+# 3 lr x 2 batch_size x 3 offline_steps x 2 train_only_FiLM x 3 B = 108 runs.
+#
+# WHY A SECOND SWEEP -- sweep_1 tuned reverse DPO on the WRONG DATA for the final comparison.
+# It used the Oct 20 `large_dp` pairs, but both final arms (maze_seeded/maze_dpo_forward_pref_only_seeded
+# and maze_seeded/maze_energy_ebm_pref_only_seeded) use `large_maze_goal_steer_train_rel_..._20261023_144250`.
+# Forward DPO was re-tuned on the new pairs (its sweep_2/sweep_3, project ...-pt-2); reverse never was, so
+# its winner was chosen against a different preference and a different held-out test set.
+#
+# It also fixes drop_n_last_frames. sweep_1 used 32 (rows 0-31, ~32 anchors per episode) while both final
+# arms use 62 (row 0 only, 200 anchors from 100 pairs), so reverse had been tuned against a 32x larger
+# anchor set than forward. 62 here makes the three methods the same experiment.
+#
+# GRID -- centred on sweep_1's winner (2000 steps, lr 1e-4, batch 64, B 2000):
+#   * offline_steps extends DOWNWARD: 2000 was sweep_1's bottom edge and won, and smaller was better
+#     for the other two methods. 2000 stays as the top, since sweep_1 already showed the optimum is <= 2000.
+#   * B keeps 2000 interior.
+#   * lr is capped at 1e-4, which was sweep_1's TOP edge and won. This is a deliberate choice: if 1e-4
+#     wins again, the ceiling is still binding and the range has to open upward. For reference, GMM's
+#     reverse-DPO winner was lr 1e-3 (gmm_seeded/gmm_dpo_original_pref_only_seeded.yaml).
+sweep:
+  training:
+    offline_steps: [500, 1000, 2000]
+    lr: [1.0e-4, 1.0e-5, 1.0e-6]
+    batch_size: [32, 64]      # 100 pairs -> 200 anchors at drop_n_last_frames 62, so keep under 200
+    train_only_FiLM: [true, false]
+  policy:
+    dpo_params:
+      B: [1000, 2000, 5000]
+
+seed: 100000
+dataset_repo_id: maze2d
+condition_type: unconditional
+env_type: large
+# No 'base' entry: the preference winners and losers are pooled into the base dataset,
+# so the denoising anchor uses only the finetuning samples.
+dataset_root:
+  # Identical to the two final arms, so all three methods are tuned and scored on the same pairs.
+  pos: 'data/maze_comparisons/large_maze_goal_steer_train_rel_maze_20261023_144250_shuffled_winners.npz'
+  neg: 'data/maze_comparisons/large_maze_goal_steer_train_rel_maze_20261023_144250_shuffled_losers.npz'
+pretrained_policy_path: 'data/maze2d_dp/large/general/train/pretrained_maze_dp'
+
+wandb:
+  enable: true
+  project: maze-dpo-original-dp-pt-2
+
+config_name: ???  # Set at runtime by run_job.py
+
+hydra:
+  run:
+    # Set `dir` to where you would like to save all of the run outputs. If you run another training session
+    # with the same value for `dir` its contents will be overwritten unless you set `resume` to true.
+    dir: data/maze2d_dp/large/general/tune/DPO_original_pref_only_sweep_2/${now:%Y.%m.%d}/${hydra.job.name}
+  job:
+    name: maze_large_tune_DPO_original_pref_only_sweep_2_${now:%Y.%m.%d.%H.%M.%S}_${env.name}_${config_name}_${policy.name}
+
+device: "cuda"  # cpu
+
+training:
+  online_steps: 0
+  # eval_freq must DIVIDE every offline_steps (eval fires on step+1 % eval_freq). At sweep_1's 2000
+  # the 500- and 1000-step cells would never evaluate and could not be selected at all.
+  eval_freq: 50
+  log_freq: 50
+  save_freq: 50
+  save_checkpoint: false
+  # 4, as every other maze arm: the base loader needs ~bs * 2.8ms / updt_s workers, which bs <= 64
+  # covers. Do NOT raise it with NTPP -- drop_n_last_frames 62 leaves 200 anchors, so an epoch is
+  # 3 batches at bs 64 (6 at 32), and with no persistent_workers in train.py every worker process is
+  # respawned at each epoch boundary. More workers is more churn per step, not more throughput.
+  num_workers: 4
+  grad_clip_norm: 10
+  lr_scheduler: cosine
+  lr_warmup_steps: 50        # 500 (sweep_1) would be 100% warmup on a 500-step run
+  adam_betas: [0.95, 0.999]
+  adam_eps: 1.0e-8
+  adam_weight_decay: 1.0e-6
+  online_steps_between_rollouts: 1
+  n_queries: 100            # cap the preference pairs used for training
+
+  delta_timestamps:
+    observation.environment_state: "[i / ${fps} for i in range(1 - ${policy.n_obs_steps}, 1)]"
+    observation.state: "[i / ${fps} for i in range(1 - ${policy.n_obs_steps}, 1)]"
+    action: "[i / ${fps} for i in range(1 - ${policy.n_obs_steps}, 1 - ${policy.n_obs_steps} + ${policy.horizon})]"
+
+  # = policy.horizon - 2, matching BOTH final arms. A pooled preference episode is 63 rows, so this
+  # keeps only row 0: the episode-start window over frames -1..62, whose single padded slot is masked
+  # by do_mask_loss_for_padding. 200 anchors in all (100 winners + 100 losers), so batch_size must stay
+  # <= 200. sweep_1 used 32 here and trained reverse DPO on ~32x more anchors than forward ever saw.
+  drop_n_last_frames: 62
+
+eval:
+  n_samples: 32     # trajectory samples per starting observation
+  opt_params: []    # plain diffusion has no energy to run IRED on
+  methods: ['ddim']
+  goal: [0.98, 9.95]                                  # maze XY; must match --goal at pair generation
+  metrics: [collision_rate, finetune_goal_dist]
+  train_obs: data/maze_obs/set_obs_40_seed0_20260427_231422_train
+  test_obs: data/maze_obs/set_obs_40_seed0_20260427_231422_test
+
+  # Preference metrics on fixed held-out sets (see envs/maze/eval.eval_maze_preference).
+  pref_metric: finetune_goal_dist
+  default_tie_tol: true       # true -> DEFAULT_SCORE_THRESHOLDS[pref_metric]; else {metric: tol}
+  pref_test_set:
+    # Held out BY START STATE: generated from the _test obs split; the same file both final arms score on.
+    winners: 'data/maze_comparisons/large_maze_goal_steer_test_rel_maze_20261023_144254_shuffled_winners.npz'
+    losers: 'data/maze_comparisons/large_maze_goal_steer_test_rel_maze_20261023_144254_shuffled_losers.npz'
+  pref_test_n: 100            # pairs scored per eval; same seeded draw for winners and losers
+  pref_test_seed: 0
+
+  # D-MSE: denoising error on the ORIGINAL demonstration data, so it measures what
+  # finetuning cost on the pretraining distribution. Named separately from dataset_root
+  # because this is a pref-only run and has no base dataset.
+  dmse_dataset: 'data/maze2d-large-sparse-v1.hdf5'
+  dmse_n: 1000
+  dmse_seed: 0
+
+policy:
+  name: diffusion
+
+  # Input / output structure.
+  n_obs_steps: 2
+  horizon: 64
+  n_action_steps: 8
+
+  input_shapes:
+    observation.environment_state: [2]
+    observation.state: ["${env.state_dim}"]
+  output_shapes:
+    action: ["${env.action_dim}"]
+
+  # Normalization / Unnormalization
+  input_normalization_modes:
+    observation.environment_state: min_max
+    observation.state: min_max
+  output_normalization_modes:
+    action: min_max
+
+  # Architecture / modeling.
+  # Vision backbone.
+  vision_backbone: resnet18
+  crop_shape: [84, 84]
+  crop_is_random: True
+  pretrained_backbone_weights: null
+  use_group_norm: True
+  spatial_softmax_num_keypoints: 32
+  # Unet.
+  down_dims: [128, 256, 512]
+  kernel_size: 5
+  n_groups: 8
+  diffusion_step_embed_dim: 128
+  use_film_scale_modulation: True
+  # Noise scheduler.
+  noise_scheduler_type: DDIM
+  num_train_timesteps: 100
+  beta_schedule: squaredcos_cap_v2
+  beta_start: 0.0001
+  beta_end: 0.02
+  prediction_type: epsilon # epsilon / sample
+  clip_sample: True
+  clip_sample_range: 1.0
+
+  # Inference
+  num_inference_steps: 10  # if not provided, defaults to `num_train_timesteps`
+
+  # Loss computation
+  do_mask_loss_for_padding: True
+
+  gradient_loss_weight: 1
+
+  supervise_energy_landscape: false
+  energy_landscape_loss_weight: 0.0
+
+  finetune_energy_landscape: false
+  finetune_loss_weight: 0.0
+
+  finetune_demos: false
+  demo_finetune_loss_weight: 0.0
+
+  finetune_dpo: true
+  finetune_dpo_forward_kl: false
