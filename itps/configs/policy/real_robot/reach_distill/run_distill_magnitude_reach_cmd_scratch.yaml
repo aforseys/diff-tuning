@@ -1,0 +1,87 @@
+# @package _global_
+# Magnitude-energy distillation of the REACH cmd base policy, COPY-NOTHING init.
+# The reach translation of real_robot/distill/run_distill_magnitude_cmd_scratch.yaml, and the
+# faithful analogue of the maze R4 arm (maze has no encoder, so its "scratch" copied nothing).
+#
+# WHY SCRATCH AND NOT DP INIT (2026-12-02): on sparse maze, R7 (DP init) distilled as well or
+# better than R4 (scratch) and then finetuned MUCH worse, immediately. loss_distill does not
+# predict finetuning quality: distillation with teacher_eps targets and the landscape term off
+# supervises the FIELD only and never constrains energy VALUES, while the preference loss
+# consumes energy DIFFERENCES. Under magnitude, E = sum(out^2), and a DP-init net starts with
+# out ~ eps_teacher, whose norm is similar everywhere -- a flat energy landscape the field
+# objective is never asked to un-flatten. Every maze finetuning result sits on a scratch base.
+# The dpinit sibling is kept for the distillation comparison, not as the finetuning candidate. See that file for the degree argument (why a DP weight copy does NOT transfer the
+# teacher's field under magnitude: eps_hat is QUADRATIC in the net output, so the required rescale
+# lambda^2 = 1/(2c) tracks the denoiser's t-varying gain and no single lambda exists). The copy is
+# kept anyway because the learned FEATURES transfer even though the field does not, and on cup that
+# beat both the encoder-only and copy-nothing arms.
+#
+# THREE DIFFERENCES FROM THE CUP VERSION, all forced by the task:
+#   1. One demo set, not two. Cup distilled over cup_multi_shelf_cmd + cup_shifted_middle_cmd
+#      because its teacher had been finetuned on both. Reach has a single converted file.
+#      Still a LIST of one -- a DICT flips train.py's `finetune` switch and silently disables
+#      distillation (compute_loss: `distilling = tune_batch is None`).
+#   2. The teacher is a PRETRAINED DP, not a finetuned one. Cup distilled
+#      finetune/.../demos120_cmd/checkpoints/020000, which is why its runs carry `_ft_` in the job
+#      name. This teacher is the 400k reach pretrain itself, so the name says `_reach_cmd` and
+#      deliberately omits `ft`.
+#   3. The teacher is PINNED at step 400000, not `last`, so a rerun distils the same weights --
+#      `last` would be whatever the pretrain had written when the run happened to start. 400000 is
+#      the reach pretrain's final scheduled checkpoint (offline_steps 400000, save_freq 40000 =
+#      10 checkpoints); the directory is zero-padded to 6 digits, which for 400000 is itself.
+#
+# `_cmd` throughout: the action LABEL is the commanded joint target (cmd/joint_pos, so the
+# chunk-relative label is q_cmd[t+i] - q_meas[t]); the model's INPUT state and the gripper label
+# stay MEASURED. Same convention as every other _cmd config.
+#
+# Inherits real_robot/cmd_labels/run_ebm_visual_cmd wholesale -- both cameras, crop 108x144,
+# horizon 16, batch 128, lr 1e-4 cosine with 500-step warmup, EMA, AMP, DDIM 10/100,
+# drop_n_last_frames 7, action_labels: commanded.
+#
+# OBSERVATION COVERAGE: teacher_rollout generates x_t from noise and takes only the CONDITIONING
+# from each batch, so `dataset_root` is exactly where the student is supervised.
+#
+# WHAT IS LOGGED: distill_anchor_weight stays at its default 0, so there is no denoising term,
+# `loss_mse` sits at its -1 sentinel and `loss_distill` is the only real scalar. eval_freq MUST
+# stay 0 (get_env registers gmm, maze2d and robosuite only), so this run is blind for its whole
+# duration -- read loss_distill in the first ~10k steps against the cup dpinit curve.
+#
+# KNOWN HAZARD, unfixed as of 2026-12-02: under use_amp the magnitude branch evaluates
+# `out.pow(2)` in fp16, which overflows to inf once |out| > 255.94, giving NaN loss and grad.
+# The cup ENCODER-ONLY arm died this way (trained encoder feeding a random FiLM UNet). The cup
+# copy-nothing arm -- this one's twin -- did NOT, because a random encoder emits a small
+# unstructured global_cond. So this should be safe, but it is not immune: a mid-run excursion
+# past |out| = 256 kills it with no eval to warn you. Watch loss_distill early.
+defaults:
+  - /policy/real_robot/cmd_labels/run_ebm_visual_cmd
+  - _self_
+
+config_name: null           # filled by run_job.py
+
+dataset_root:
+  - data/real_robot/reach_multi_shelf_cmd.hdf5     # 420 demos, 104237 rows, cmd/joint_pos
+
+teacher_policy_path: 'data/real_robot/reach/train/2026.12.01/01.17.46_real_robot_diffusion_visual_reach_cmd/checkpoints/400000/pretrained_model'
+init_from_teacher: false          # UNet random
+init_encoder_from_teacher: false  # encoder random too -- copy nothing, as the maze R4 arm did
+
+hydra:
+  run:
+    dir: data/real_robot/reach/distill/${now:%Y.%m.%d}/${hydra.job.name}
+  job:
+    name: ${now:%H.%M.%S}_${env.name}_distill_magnitude_scratch_reach_cmd
+
+wandb:
+  project: "real-robot-reach-distill"
+
+training:
+  offline_steps: 400000      # full budget: nothing is copied, matching the cup scratch arm
+  save_freq: 40000           # 10 checkpoints
+
+policy:
+  energy_mode: magnitude
+  distill_sampler: teacher_rollout
+  distill_target: teacher_eps
+  # The contrastive term belongs to the ordinary loss, i.e. to the anchor, and the anchor is off.
+  supervise_energy_landscape: false
+  energy_landscape_loss_weight: 0.0

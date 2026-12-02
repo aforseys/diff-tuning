@@ -2,8 +2,12 @@
 # real_robot_reach_distill.sh
 #
 # Supercloud LLsub submission for the REACH magnitude-energy distillation:
-# configs/policy/real_robot/reach_distill/ -- currently one config,
-#   run_distill_magnitude_reach_cmd (magnitude, full teacher init, 200k steps).
+# configs/policy/real_robot/reach_distill/ -- one config, COPY-NOTHING init (scratch):
+#   run_distill_magnitude_reach_cmd_scratch        400k steps, ~48 h
+# The DP-init config was moved to reach_distill_dpinit/ after sparse R7 showed DP init finetunes
+# far worse despite distilling as well -- loss_distill does not predict finetuning quality.
+# No half-budget twin: save_freq 40000 writes a checkpoint every ~5 h, and checkpoints hold the
+# EMA weights, so an earlier checkpoint is the fallback if 48 h does not fit the schedule.
 # The cup distills live in configs/policy/real_robot/distill/ and are NOT picked up here
 # (real_robot_distill.sh globs that folder).
 #

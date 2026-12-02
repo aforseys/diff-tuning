@@ -21,12 +21,14 @@ dataset_root:
   # compared on identical preference data. Training uses the first n_queries=100.
   pos: 'data/maze_comparisons/sparse_center_rate_train_maze_20261129_220544_shuffled_winners.npz'
   neg: 'data/maze_comparisons/sparse_center_rate_train_maze_20261129_220544_shuffled_losers.npz'
-# Base = R7, the DP-INIT magnitude distill (init_from_teacher: true), not R4's scratch init.
-# R7 distilled as well or better, and DP init is what the real-robot magnitude distill uses, so the
-# two domains now describe the same method. R4 and R7 differ by that one key and nothing else.
-# CAVEAT: the finetune params were tuned on R4 (every maze_sparse_ft* suite), so they are
-# transplanted to R7 here rather than re-tuned on it.
-pretrained_policy_path: 'data/maze2d_dp/sparse/gc/distill/2026.11.30/02.19.59_maze2d_r7_magnitude_dp_rollout/checkpoints/100000/pretrained_model'
+# Base = R4, the SCRATCH-init magnitude distill, pinned at its final step 100000.
+# R7 (the DP-init twin, init_from_teacher: true) was tried and is MUCH worse: on the
+# sparse_ftda recipe it degraded immediately, 2026-12-02. See maze_sparse_ft_distill_r7/.
+# This is despite R7 distilling as well or better -- loss_distill does NOT predict finetuning
+# quality here, which is the point to remember: distillation with teacher_eps targets and the
+# landscape term off supervises the FIELD only and never constrains energy VALUES, and the
+# preference loss consumes energy DIFFERENCES. Do not switch this base on a distillation curve.
+pretrained_policy_path: 'data/maze2d_dp/sparse/gc/distill/2026.11.24/01.57.08_maze2d_r4_magnitude_scratch_rollout/checkpoints/100000/pretrained_model'
 # The distillation teacher, for the distill anchor: the EBM's own training loss on sparse WAS
 # distillation, so anchoring to it is the faithful 'regularize toward my own objective' choice.
 teacher_policy_path: 'data/maze2d_dp/sparse/gc/train/dp_sparse_gc/pretrained_model'
