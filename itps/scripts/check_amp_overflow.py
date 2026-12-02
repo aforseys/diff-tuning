@@ -92,8 +92,10 @@ def main():
     unet = diff.unet  # EBMWrapper.model aliases this; policy.diffusion.model is the wrapper
 
     with torch.no_grad():
-        nb = policy.normalize_inputs(dict(batch))
-        nb = policy.normalize_targets(nb)
+        # _prepare_batch does BOTH normalize calls AND adds the stacked `observation.images`
+        # key that _prepare_global_conditioning requires on an image policy. Doing the two
+        # normalize calls by hand omits the stack and raises KeyError: 'observation.images'.
+        nb = policy._prepare_batch(dict(batch))
         global_cond = diff._prepare_global_conditioning(nb)
         traj = nb["action"]  # (B, horizon, action_dim)
 
