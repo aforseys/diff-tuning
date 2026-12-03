@@ -693,7 +693,25 @@ def create_lerobot_dataset_card(tags: list | None = None, text: str | None = Non
     return card
 
 class PreferencePairDataset(torch.utils.data.Dataset):
-    def __init__(self, pos_ds, neg_ds, n_queries=None):
+    """One item per preference pair.
+
+    Two modes, selected by `n_chunks`/`random_offset`:
+
+    K = 1, no offset (the default, and every maze/GMM run): one `horizon`-length window at each
+    episode start, assembled once and cached. Bit-identical to the original implementation.
+
+    K > 1 or random_offset: the item is K CONSECUTIVE windows of `chunk_stride` rows starting at a
+    shared offset s, stacked to (K, ...) per key. Needed when horizon << episode length -- on maze a
+    64-step horizon was the whole episode, on the robot a 16-step horizon is 6% of one. s is drawn
+    per __getitem__ and SHARED by winner and loser, so chunk k is the same wall-clock frame in both;
+    that matters because the two trajectories are behaviourally identical before the branch, and
+    aligned identical chunks cancel in the energy/error difference while misaligned ones do not.
+    Caching is impossible in this mode (s is redrawn every call), which is also why it would be
+    unaffordable: K windows of images per side.
+    """
+
+    def __init__(self, pos_ds, neg_ds, n_queries=None, n_chunks=1, chunk_stride=None,
+                 random_offset=False):
         assert len(pos_ds) == len(neg_ds), \
             f"Positive ({len(pos_ds)}) and negative ({len(neg_ds)}) datasets must be same length."
         self.pos_ds = pos_ds
@@ -721,6 +739,26 @@ class PreferencePairDataset(torch.utils.data.Dataset):
             "from": torch.arange(n, dtype=torch.long),
             "to": torch.arange(1, n + 1, dtype=torch.long),
         }
+
+        self.n_chunks = int(n_chunks)
+        self.chunk_stride = int(chunk_stride) if chunk_stride is not None else 0
+        self.random_offset = bool(random_offset)
+        self._chunked = self.n_chunks > 1 or self.random_offset
+
+        if self._chunked:
+            assert self.chunk_stride > 0, \
+                "chunk_stride (the policy horizon) is required when n_chunks > 1 or random_offset"
+            span = self.chunk_stride * self.n_chunks
+            lengths = pos_ds.episode_data_index["to"] - pos_ds.episode_data_index["from"]
+            self.max_offsets = (lengths[: len(self.start_indices)] - span).tolist()
+            short = [i for i, m in enumerate(self.max_offsets) if m < 0]
+            assert not short, (
+                f"{len(short)} pair(s) have fewer than {span} rows, so {self.n_chunks} chunks of "
+                f"{self.chunk_stride} do not fit; shortest is "
+                f"{span + min(self.max_offsets)} rows. Lower n_chunks or regenerate the pairs."
+            )
+            self._items = None
+            return
 
         # One item per pair, so the dataset is `n` windows total and they never change,
         # while the loader redraws batch_size of them every step. Assemble each once here:
@@ -750,8 +788,24 @@ class PreferencePairDataset(torch.utils.data.Dataset):
         # one item per episode, not per frame
         return len(self.start_indices)
 
+    @staticmethod
+    def _stack(samples):
+        """K per-chunk sample dicts -> one dict of (K, ...) tensors."""
+        return {k: torch.stack([smp[k] for smp in samples]) for k in samples[0]}
+
     def __getitem__(self, idx):
-        return self._items[idx]
+        if not self._chunked:
+            return self._items[idx]
+        start_idx = int(self.start_indices[idx].item())
+        # torch's RNG is reseeded per DataLoader worker, so workers draw different offsets.
+        max_off = self.max_offsets[idx]
+        s = int(torch.randint(0, max_off + 1, (1,)).item()) if self.random_offset else 0
+        pos, neg = [], []
+        for k in range(self.n_chunks):
+            row = start_idx + s + k * self.chunk_stride
+            pos.append(self.pos_ds[row])
+            neg.append(self.neg_ds[row])
+        return {"pos": self._stack(pos), "neg": self._stack(neg)}
 
 
 def concat_pairs_as_base(pos_ds, neg_ds, n_queries=None):

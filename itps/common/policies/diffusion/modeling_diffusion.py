@@ -824,7 +824,12 @@ class EBMWrapper(nn.Module):
                 # eps rather than near 2x it.
                 energy_per_state = 0.5 * x * out
             else:
-                energy_per_state = out.pow(2)
+                # .float() is load-bearing under torch.autocast: fp16 maxes out at 65504, so a bare
+                # out.pow(2) overflows to inf once |out| > sqrt(65504) = 255.94, and torch.autograd.grad
+                # of an inf is NaN -- loss and grad NaN on the step it first happens, with no warning.
+                # The product branch above is LINEAR in `out` and tolerates ~1e4, which is why it has
+                # never shown this. Upcasting here also keeps the sum below in fp32.
+                energy_per_state = out.float().pow(2)
 
             # Don't use padding actions in energy calculation
             if mask is not None:

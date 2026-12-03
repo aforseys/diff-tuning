@@ -433,21 +433,28 @@ def train(cfg: DictConfig, out_dir: str | None = None, job_name: str | None = No
         # `init_encoder_from_teacher` defaults to true, i.e. an encoder transfers unless a config
         # opts out. The opt-out exists only to run a true copy-nothing control.
         copied = set()
-        if hasattr(policy.diffusion, "rgb_encoder") and cfg.get("init_encoder_from_teacher", True):
-            copied |= {"rgb_encoder"}
-        if cfg.get("init_from_teacher"):
-            copied |= {"unet"}
-        for name in copied:
-            getattr(policy.diffusion, name).load_state_dict(
-                getattr(ref_policy.diffusion, name).state_dict()
-            )
-        if cfg.get("init_from_teacher"):
-            # Only meaningful when a FULL init is intended; with the UNet deliberately left random
-            # it would fire on the UNet itself.
-            leftover = {n.split(".")[0] for n, _ in policy.diffusion.named_parameters()} - copied - {"model"}
-            assert not leftover, f"teacher init would skip learnable submodules: {leftover}"
-        if copied:
-            logging.info(f"initialized {sorted(copied)} from teacher {teacher_path}")
+        if cfg.resume:
+            # Enforces the claim above. A resumed run already carries its own trained weights, and
+            # make_policy has just loaded them; copying the teacher here would silently overwrite the
+            # encoder -- and the UNet too under init_from_teacher -- discarding the run's progress.
+            # No script sets resume today, so this is a guard rather than a fix to observed behaviour.
+            logging.info("resume: keeping checkpoint weights, skipping teacher init")
+        else:
+            if hasattr(policy.diffusion, "rgb_encoder") and cfg.get("init_encoder_from_teacher", True):
+                copied |= {"rgb_encoder"}
+            if cfg.get("init_from_teacher"):
+                copied |= {"unet"}
+            for name in copied:
+                getattr(policy.diffusion, name).load_state_dict(
+                    getattr(ref_policy.diffusion, name).state_dict()
+                )
+            if cfg.get("init_from_teacher"):
+                # Only meaningful when a FULL init is intended; with the UNet deliberately left random
+                # it would fire on the UNet itself.
+                leftover = {n.split(".")[0] for n, _ in policy.diffusion.named_parameters()} - copied - {"model"}
+                assert not leftover, f"teacher init would skip learnable submodules: {leftover}"
+            if copied:
+                logging.info(f"initialized {sorted(copied)} from teacher {teacher_path}")
 
     # EMA of the policy weights, wired exactly as in Diffusion Policy's train workspace: a deepcopy taken
     # here, `ema.step(policy)` after every optimizer/scheduler step, and the EMA copy is what gets evaluated
