@@ -1,5 +1,10 @@
 # @package _global_
-# ELF preference fine-tuning on the cup task -- the CENTRE cell of the sweep, and the smoke config.
+# ELF preference fine-tuning on the cup task -- the MIDDLE cell of the sweep, and the smoke config.
+#
+# "mid" = the centre of the beta x w grid (beta = beta0, w = w0). It has NOTHING to do with energy
+# CENTERING: no reference samples are precomputed, loaded or subtracted anywhere in this config.
+# The centering ablation is a separate, later submission -- it needs a frozen-s precompute of the
+# base policy's IRED samples plus a frozen-s uncentered control, neither of which exists yet.
 #
 # Doubles as the smoke test: run it with training.offline_steps=20 training.eval_freq=10 and it
 # exercises everything the 22-run wave needs -- the chunked pair loader, the folded energy loss,
@@ -69,8 +74,11 @@ wandb:
 
 training:
   offline_steps: 1000
-  eval_freq: 50              # = lr_warmup_steps, so the drift baseline is taken at the end of the
-                             # warmup ramp, where the policy has barely moved
+  eval_freq: 100             # = lr_warmup_steps, so the drift baseline is taken exactly at the end
+                             # of the warmup ramp, where the policy has barely moved. Also the cost
+                             # driver: eval measured ~56 s against 0.38 s/step of training, so 10
+                             # calls is ~9 min on top of ~6 min of training. Must match the FKPD
+                             # arm's value or the two methods' drift baselines differ.
   save_freq: 1000            # final model only
   log_freq: 10
   batch_size: 16

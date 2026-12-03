@@ -1,0 +1,14 @@
+# @package _global_
+defaults:
+- /policy/real_robot/pref/run_elf_mid
+- _self_
+wandb:
+  enable: true
+  project: real-robot-pref
+hydra:
+  job:
+    name: control_anchoronly_film${training.train_only_FiLM}_${now:%H.%M.%S}
+policy:
+  finetune_loss_weight: 0.0
+training:
+  train_only_FiLM: false

@@ -1,0 +1,15 @@
+# @package _global_
+defaults:
+- /policy/real_robot/pref/run_elf_mid
+- _self_
+wandb:
+  enable: true
+  project: real-robot-pref
+hydra:
+  job:
+    name: elf_b${policy.energy_beta}_w${policy.finetune_loss_weight}_film${training.train_only_FiLM}_${now:%H.%M.%S}
+policy:
+  energy_beta: 0.01
+  finetune_loss_weight: 2
+training:
+  train_only_FiLM: true

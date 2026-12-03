@@ -1,0 +1,53 @@
+# @package _global_
+# FKPD arm of the cup preference sweep: 3 rho x 3 mu x 2 FiLM = 18 runs.
+# Deliberately the same size as the ELF arm, so neither method is better explored than the other.
+#
+# Everything not swept comes from run_fkpd_mid.yaml. Same pairs, K, batch and steps as the ELF arm,
+# so the two methods are separated only by the objective.
+#
+# THE AXES:
+#
+#   policy.dpo_params.rho  [250, 500, 1000]  -- round values spanning calibration AND maze.
+#     The exact analogue of ELF's energy_beta. The bracket goes DOWN rather than up because FKPD's
+#     delta distribution is heavy-tailed: at rho0 the median pair is at |z| = 2 but 29% are already
+#     past |z| = 6, against 1% for ELF at its beta0. rho0 is also the noisier of the two estimates
+#     (it read 652 on an earlier run, i.e. 1000 and 250 straddle both readings), so treat 250 as the
+#     safer cell, not the weaker one.
+#     500 is maze's TUNED value, carried over literally -- the baseline's counterpart to the ELF
+#     arm keeping w = 2. It happens to sit between the two calibrated cells, so this axis spans
+#     "what the measurement says" and "what was tuned on a working system" without extra runs.
+#
+#   policy.dpo_params.mu  [0.05, 0.1, 0.2]  = maze's two tuned values, plus one step up.
+#     Weight on the base denoising error INSIDE the sigmoid, holding the policy near its base
+#     distribution. A 2x ladder centred on maze's 0.1, so the two tuned cells are bracketed rather
+#     than sitting at the edge. Extended UPWARD rather than down because the robot run has 15x the
+#     preference volume per step (K=15) pulling against this term, so if anything it needs a
+#     stronger anchor here, not a weaker one. Not set from the measured step-0 gradient ratio
+#     (1.5e-4): mu anchors the distribution, it does not balance gradient norms.
+#
+#   training.train_only_FiLM  [false, true]  -- as in the ELF arm, and the reason it is swept at
+#     all: maze's winning DPO configs used FiLM-only on a 16.4M UNet, and this one is 66.9M.
+#
+# Expand with:
+#   python scripts/generate_configs.py \
+#       --config configs/policy/real_robot/pref/sweep/fkpd.yaml \
+#       --out_dir configs/policy/real_robot/pref/sweep/fkpd/
+defaults:
+  - /policy/real_robot/pref/run_fkpd_mid
+  - _self_
+
+sweep:
+  policy:
+    dpo_params:
+      rho: [250, 500, 1000]
+      mu: [0.05, 0.1, 0.2]
+  training:
+    train_only_FiLM: [false, true]
+
+wandb:
+  enable: true
+  project: "real-robot-pref"
+
+hydra:
+  job:
+    name: fkpd_r${policy.dpo_params.rho}_mu${policy.dpo_params.mu}_film${training.train_only_FiLM}_${now:%H.%M.%S}

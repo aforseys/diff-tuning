@@ -1,0 +1,34 @@
+# @package _global_
+# CONTROL arm: 2 runs, ELF with the preference term switched OFF (finetune_loss_weight 0).
+#
+# The distill anchor alone, on the same data for the same 1000 steps. This is the maze F1/F2
+# control translated to the robot, and it answers the question every positive result in the sweep
+# has to survive: does shelf_share_e3 move because of the PREFERENCE term, or does it move because
+# 1000 more steps of anchoring on the cup demos moves it anyway?
+#
+# Without this, a sweep cell that shifts shelf share proves nothing. Cheap at ~25 min a run, and
+# the only way to attribute the effect.
+#
+# Both FiLM settings, so each real arm has a capacity-matched control.
+#
+# Expand with:
+#   python scripts/generate_configs.py \
+#       --config configs/policy/real_robot/pref/sweep/control.yaml \
+#       --out_dir configs/policy/real_robot/pref/sweep/control/
+defaults:
+  - /policy/real_robot/pref/run_elf_mid
+  - _self_
+
+sweep:
+  policy:
+    finetune_loss_weight: [0.0]
+  training:
+    train_only_FiLM: [false, true]
+
+wandb:
+  enable: true
+  project: "real-robot-pref"
+
+hydra:
+  job:
+    name: control_anchoronly_film${training.train_only_FiLM}_${now:%H.%M.%S}

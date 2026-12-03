@@ -1,0 +1,101 @@
+# @package _global_
+# FKPD (forward-KL DPO) preference fine-tuning on the cup task -- the MIDDLE cell of its grid.
+#
+# The DP-side counterpart of run_elf_mid.yaml, on the same pairs, the same K, the same batch and
+# the same step count, so the two methods differ only in the objective. Its base is the DP policy
+# the ELF base was distilled FROM, which is the fairest available pairing: same data, same
+# architecture family, one distillation apart.
+#
+# rho 1089 = 2 / median|S- - S+|, where the median is 0.00184 in MEAN-denoising-error units summed
+# over K=15 chunks (calibration 2026-12-03). It is the exact analogue of ELF's energy_beta: inside
+# the sigmoid, the only knob that can move a saturated pair back into the graded band.
+#
+# TWO CAUTIONS ON THAT NUMBER:
+#   1. It is NOISY. The same measurement read 652 on an earlier run; each pair contributes one
+#      offset, one timestep and one eps draw, so the median moves. (That run-to-run swing was
+#      partly an RNG-ordering bug, since fixed, but the sampling noise is real.)
+#   2. FKPD's tails are much heavier than ELF's: at rho0 the median pair sits at |z| = 2 but 29%
+#      of pairs are ALREADY past |z| = 6, i.e. a third of the batch contributes no gradient. That
+#      is why the sweep brackets DOWNWARD from rho0 rather than up.
+#
+# mu sits INSIDE the sigmoid too, multiplying the base denoising error -- so unlike ELF's
+# finetune_loss_weight it is a true ratio knob, not a post-hoc scale. The measured step-0 gradient
+# ratio was 1.5e-4, far below maze's tuned 0.05-0.1; the sweep uses the maze values because mu's
+# job is to hold the base distribution, not to balance gradients.
+defaults:
+  - /policy/real_robot/cmd_labels/run_dp_visual_cmd
+  - _self_
+
+config_name: null           # filled by run_job.py
+condition_type: unconditional
+
+dataset_root:
+  pos: data/real_robot/pairs/cup_pref_train_winners.hdf5
+  neg: data/real_robot/pairs/cup_pref_train_losers.hdf5
+  base:
+    - data/real_robot/cup_multi_shelf_cmd.hdf5
+    - data/real_robot/cup_shifted_middle_cmd.hdf5
+
+pretrained_policy_path: 'data/real_robot/finetune/2026.11.26/20.29.06_real_robot_diffusion_demos120_cmd/checkpoints/020000/pretrained_model'
+# NO teacher_policy_path: FKPD's regularizer is the denoising error on `batch` under the CURRENT
+# policy (forward KL), not a frozen reference. Setting one would make train.py copy the teacher's
+# normalizers and encoder over this policy's for no reason.
+
+hydra:
+  run:
+    dir: data/real_robot/pref/${now:%Y.%m.%d}/${hydra.job.name}
+  job:
+    name: ${now:%H.%M.%S}_${env.name}_fkpd_pref_cup_cmd
+
+wandb:
+  project: "real-robot-pref"
+
+training:
+  offline_steps: 1000
+  eval_freq: 100
+  save_freq: 1000
+  log_freq: 10
+  batch_size: 16
+  num_workers: 8
+  lr: 1.0e-5
+  lr_scheduler: cosine
+  lr_warmup_steps: 100
+  n_queries: 100
+
+  pref_n_chunks: 15
+  pref_chunk_stride: 16
+  pref_random_offset: true
+
+  train_only_FiLM: false
+
+  ema:
+    enable: false
+
+eval:
+  heldout_pos: data/real_robot/pairs/cup_pref_heldout_winners.hdf5
+  heldout_neg: data/real_robot/pairs/cup_pref_heldout_losers.hdf5
+  n_pairs: 100
+  branch_frame: 158
+  branch_frame_end: 174
+  pre_branch_end: 150
+  n_obs: 128
+  n_pre_branch: 256
+  batch_size: 4
+  # DDIM only: the plain policy's run_inference rejects anything else. ELF additionally reports
+  # IRED, and both report ddim, so the cross-method comparison is always on common ground.
+  methods: ['ddim']
+
+policy:
+  name: diffusion
+
+  finetune_dpo_forward_kl: true
+  dpo_params:
+    rho: 1089
+    mu: 0.1
+    b: 0
+
+  gradient_loss_weight: 1.0
+
+  freeze_rgb_encoder: true
+
+  do_mask_loss_for_padding: True

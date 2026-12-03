@@ -239,6 +239,12 @@ def log_eval_info(logger, info, step, cfg, dataset, is_online):
                             f"success:{pc_success:.1f}%",
                             f"eval_s:{eval_s:.3f}",
                             ]
+    else:
+        # Every registered env returns its own metric names, so print whatever came back rather
+        # than naming any. Without this a real_robot eval logs a bare step line and the numbers are
+        # visible only in wandb -- useless for a smoke run, which is exactly when they matter most.
+        log_items += [f"{k}:{v:.4g}" for k, v in sorted(info.items())
+                      if isinstance(v, (int, float)) and not isinstance(v, bool)]
 
     logging.info(" ".join(log_items))
 
@@ -685,6 +691,16 @@ def train(cfg: DictConfig, out_dir: str | None = None, job_name: str | None = No
             drop_last=True,
         )
         pt_dl_iter = cycle(pref_tune_dataloader)
+        # K is the difference between "comparing whole trajectories" and "comparing the first
+        # `horizon` frames of two demos that are still identical there", and it is set from config
+        # keys that silently default to 1. Print what the loader actually built, and the shape it
+        # actually emits, so a K=1 run can never be mistaken for a K=15 one.
+        _probe = pref_tune_dataset[0]["pos"]["action"].shape
+        logging.info(
+            f"pref loader: {len(pref_tune_dataset)} pairs  K={pref_tune_dataset.n_chunks}  "
+            f"stride={pref_tune_dataset.chunk_stride}  random_offset={pref_tune_dataset.random_offset}  "
+            f"chunked={pref_tune_dataset._chunked}  workers={pref_workers}  item action shape={tuple(_probe)}"
+        )
 
     # Ensure non-film parameters are frozen if desired
     if train_FiLM_only: 

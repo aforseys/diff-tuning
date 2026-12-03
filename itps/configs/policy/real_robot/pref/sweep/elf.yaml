@@ -1,0 +1,53 @@
+# @package _global_
+# ELF arm of the cup preference sweep: 3 beta x 3 w x 2 FiLM = 18 runs.
+#
+# Everything not swept comes from run_elf_mid.yaml -- same pairs, same K=15, same batch 16, same
+# 1000 steps, same frozen encoder, EMA off. Read that file for why each fixed value is what it is.
+#
+# THE AXES, and what each one answers:
+#
+#   policy.energy_beta  [0.01, 0.05, 0.1]  -- round values spanning the calibrated bracket.
+#     Where each pair lands on the sigmoid. The measured beta0 was 0.0578 (= 2 / median|S- - S+|),
+#     putting the median pair at |z| = 2 with 1% saturated; 0.05 is that cell. 0.01 and 0.1 bracket
+#     it roughly 5x either way. The upper end is deliberately not higher: at 4x beta0 (0.23) 60% of
+#     pairs are past |z| = 6 and contribute no gradient at all.
+#
+#   policy.finetune_loss_weight  [0.02, 0.2, 2]  -- two decades, anchored on maze's tuned value.
+#     How loudly the preference term speaks relative to the distill anchor. The three cells bracket
+#     three defensible targets rather than one:
+#       2     maze's TUNED value, used literally (sparse_bottom_ebm: lr 1e-5, batch 32, FiLM false).
+#       0.2   near maze's value adjusted for K. K=15 inflates the preference term's volume ~15x
+#             relative to the anchor -- maze ran 2x32x1 = 64 preference windows against 32 anchor
+#             windows (2:1), this runs 2x16x15 = 480 against 16 (30:1) -- so 2/15 ~ 0.13.
+#       0.02  measured step-0 PARITY: |grad anchor| / |grad pref| = 1.72 / 73.9 = 0.023.
+#     Which of the three is right is exactly what this axis is for; the K argument above is
+#     reasoning, not measurement.
+#     Note this sits OUTSIDE the sigmoid, so it cannot rescue a saturated pair; that is beta's job.
+#
+#   training.train_only_FiLM  [false, true]  = 67M trainable vs ~6M.
+#     false trains the whole UNet (the encoder is frozen either way). true restricts to the FiLM
+#     conditioning layers, which is what maze's tuned DPO runs used. Capacity is the one axis where
+#     maze's answer may not transfer: its UNet is 16.4M against this one's 66.9M.
+#
+# Expand with:
+#   python scripts/generate_configs.py \
+#       --config configs/policy/real_robot/pref/sweep/elf.yaml \
+#       --out_dir configs/policy/real_robot/pref/sweep/elf/
+defaults:
+  - /policy/real_robot/pref/run_elf_mid
+  - _self_
+
+sweep:
+  policy:
+    energy_beta: [0.01, 0.05, 0.1]
+    finetune_loss_weight: [0.02, 0.2, 2]
+  training:
+    train_only_FiLM: [false, true]
+
+wandb:
+  enable: true
+  project: "real-robot-pref"
+
+hydra:
+  job:
+    name: elf_b${policy.energy_beta}_w${policy.finetune_loss_weight}_film${training.train_only_FiLM}_${now:%H.%M.%S}

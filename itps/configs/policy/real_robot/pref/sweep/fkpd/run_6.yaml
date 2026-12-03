@@ -1,0 +1,16 @@
+# @package _global_
+defaults:
+- /policy/real_robot/pref/run_fkpd_mid
+- _self_
+wandb:
+  enable: true
+  project: real-robot-pref
+hydra:
+  job:
+    name: fkpd_r${policy.dpo_params.rho}_mu${policy.dpo_params.mu}_film${training.train_only_FiLM}_${now:%H.%M.%S}
+policy:
+  dpo_params:
+    rho: 500
+    mu: 0.05
+training:
+  train_only_FiLM: false
