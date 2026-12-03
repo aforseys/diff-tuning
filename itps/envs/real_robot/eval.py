@@ -10,7 +10,8 @@ is that a 22-run sweep is otherwise BLIND -- `loss` is the only real scalar a ro
 
 The five metrics, and what each is for:
 
-  shelf_share_e3      PRIMARY SELECTOR. Conditioned on held-out observations from the window where
+  shelf_share_e3/<s>  PRIMARY SELECTOR, one per sampler <s> (ired_0, ddim). Conditioned on
+                      held-out observations from the window where
                       the three shelves are actually separable (>= `branch_frame`), sample a chunk
                       and classify it against the per-shelf centroids of the held-out demos. The
                       observations are balanced across e1/e2/e3, so a policy that has absorbed the
@@ -239,10 +240,13 @@ def eval_real_robot(policy, cfg, seed=None):
             _STEP0_CACHE[key0] = actions.detach().clone()
         agg[f"drift/{name}"] = float((actions - _STEP0_CACHE[key0]).pow(2).sum(-1).sqrt().mean())
 
-    # Primary selector, flat-named so sweeps can sort on it without knowing the sampler.
-    if names:
-        agg["shelf_share_e3"] = agg[f"shelf_share_e3/{names[0]}"]
-        agg["drift"] = agg[f"drift/{names[0]}"]
+    # NO flat `shelf_share_e3` / `drift` keys, deliberately. Every sampled metric is suffixed with
+    # the sampler that produced it, because the two arms do not run the same ones: ELF reports
+    # ired_0 AND ddim, FKPD reports ddim only (its run_inference rejects anything else). A flat key
+    # would have to pick one per policy, and picking "the first" silently means IRED for ELF and
+    # DDIM for FKPD -- a cross-method comparison of two different samplers, which looks like a
+    # result and is not. Compare arms on `.../ddim`, which both report; read `.../ired_0` as ELF's
+    # own sampler of interest against ELF's ddim.
 
     # ---- pre-branch guardrail: frames the preference says nothing about
     pre_rows = _window_rows(ds["pos"], n_pairs, 0, int(ev.get("pre_branch_end", 150)))
