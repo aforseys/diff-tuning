@@ -45,13 +45,6 @@ from itps.common.policies.utils import (
 DEFAULT_ENERGY_N_NOISE = 10
 DEFAULT_ENERGY_SEED = 0
 
-## --- helper functions --- ##
-
-def extract(a, t, x_shape):
-    b, *_ = t.shape
-    out = a.gather(-1, t)
-    return out.reshape(b, *((1,) * (len(x_shape) - 1)))
-
 class DiffusionPolicy(nn.Module, PyTorchModelHubMixin):
     """
     Diffusion Policy as per "Diffusion Policy: Visuomotor Policy Learning via Action Diffusion"
@@ -269,18 +262,14 @@ class DiffusionModel(nn.Module):
             prediction_type=config.prediction_type,
         )
 
-        # Per-timestep weights applied to the training losses (see `_timestep_weight`). Saved with the model.
-        # Currently uniform; alternatives below.
-        loss_weight = torch.ones(config.num_train_timesteps)
-        # alphas_cumprod = self.noise_scheduler.alphas_cumprod
-        # snr = alphas_cumprod / (1 - alphas_cumprod)
-        # if self.config.prediction_type == "epsilon":
-        #     loss_weight = snr / (snr + 1)  # = alphas_cumprod
-        # elif self.config.prediction_type == "sample":
-        #     loss_weight = snr
-        # else:
-        #     raise NotImplementedError("Prediction type not recognized")
-        self.register_buffer("loss_weight", loss_weight.to(torch.float32))
+        # DEAD BUFFER, DELIBERATELY KEPT. Nothing reads it. It fed a per-timestep loss weight
+        # (`_timestep_weight`, removed 2026-12) that was `torch.ones(...)` in every run ever done --
+        # an identity multiply whose only effect was to obscure which weights sit INSIDE the
+        # preference sigmoid and which sit outside it. The buffer itself cannot be deleted: it is in
+        # the state_dict of every existing checkpoint and `from_pretrained` loads safetensors with
+        # strict=True, so dropping it makes every base policy (robot ELF/DP, every maze EBM) fail to
+        # load on an unexpected key. To reinstate SNR weighting, see git history for this block.
+        self.register_buffer("loss_weight", torch.ones(config.num_train_timesteps, dtype=torch.float32))
 
         if config.num_inference_steps is None:
             self.num_inference_steps = self.noise_scheduler.config.num_train_timesteps
@@ -537,7 +526,7 @@ class DiffusionModel(nn.Module):
             loss = 0.0
             if distilling:
                 x_t, timesteps_distill, target, mask = self._distillation_points(batch, timesteps, ref_model)
-                loss_distill = self._timestep_weight(timesteps_distill) * self._compute_denoising_sq_error(
+                loss_distill = self._compute_denoising_sq_error(
                     batch, timesteps_distill, None, mask=mask, noisy_trajectory=x_t, target=target
                 )
                 loss = loss + self.config.gradient_loss_weight * loss_distill
@@ -546,7 +535,7 @@ class DiffusionModel(nn.Module):
             # anchor_weight is 1.0 whenever we are not distilling, so this is the ordinary loss.
             if anchor_weight > 0:
                 eps = torch.randn(trajectory.shape, device=trajectory.device)
-                loss_mse = self._timestep_weight(timesteps) * self._compute_denoising_sq_error(
+                loss_mse = self._compute_denoising_sq_error(
                     batch, timesteps, eps, mask=self._padding_mask(batch)
                 )
                 loss = loss + anchor_weight * self.config.gradient_loss_weight * loss_mse
@@ -576,29 +565,38 @@ class DiffusionModel(nn.Module):
         assert "pref" in tune_batch, "Tuning batch must contain pairwise preferences"
         assert ref_model is not None, "finetune_dpo requires a frozen reference policy"
         pos_batch, neg_batch = tune_batch["pref"]
+        # K chunks per pair fold into the batch dimension; timesteps are drawn per PAIR and repeated
+        # so every chunk of a pair is read at the same noise level (otherwise the sum mixes scales).
+        pos_batch, k = self._fold_chunks(pos_batch)
+        neg_batch, _ = self._fold_chunks(neg_batch)
+        t = timesteps.repeat_interleave(k)
         device = pos_batch["action"].device
 
         # Draw eps^+ and eps^- independently.
         eps_pos = torch.randn(pos_batch["action"].shape, device=device)
         eps_neg = torch.randn(neg_batch["action"].shape, device=device)
 
-        # Pref dataset contains full horizon trajectories so no mask needed
-        pos_mse_loss = self._compute_denoising_sq_error(pos_batch, timesteps, eps_pos)
-        neg_mse_loss = self._compute_denoising_sq_error(neg_batch, timesteps, eps_neg)
+        # Masks are a no-op wherever the pair set is full-horizon (every maze/GMM run, and the robot
+        # pairs, which are built to fit K*horizon rows). Threaded anyway so a short pair cannot
+        # quietly contribute copy-padded actions to the comparison.
+        mask_pos, mask_neg = self._padding_mask(pos_batch), self._padding_mask(neg_batch)
+        pos_mse_loss = self._compute_denoising_sq_error(pos_batch, t, eps_pos, mask=mask_pos)
+        neg_mse_loss = self._compute_denoising_sq_error(neg_batch, t, eps_neg, mask=mask_neg)
         # Reference terms reuse the same noise and timesteps, so each difference below isolates
         # how far this policy has moved from the reference on that trajectory.
         with torch.no_grad():
-            ref_pos_mse_loss = ref_model.diffusion._compute_denoising_sq_error(pos_batch, timesteps, eps_pos)
-            ref_neg_mse_loss = ref_model.diffusion._compute_denoising_sq_error(neg_batch, timesteps, eps_neg)
+            ref_pos_mse_loss = ref_model.diffusion._compute_denoising_sq_error(pos_batch, t, eps_pos, mask=mask_pos)
+            ref_neg_mse_loss = ref_model.diffusion._compute_denoising_sq_error(neg_batch, t, eps_neg, mask=mask_neg)
 
         dpo = self.config.dpo_params
-        w = self._timestep_weight(timesteps)
 
-        loss_mse_raw = 0.5 * (pos_mse_loss + neg_mse_loss)
-        loss_dpo_finetune = -w * (pos_mse_loss - ref_pos_mse_loss - (neg_mse_loss - ref_neg_mse_loss))
+        loss_mse_raw = self._unfold_sum(0.5 * (pos_mse_loss + neg_mse_loss), k)
+        loss_dpo_finetune = -self._unfold_sum(
+            pos_mse_loss - ref_pos_mse_loss - (neg_mse_loss - ref_neg_mse_loss), k
+        )
         loss = -F.logsigmoid(dpo["B"] * loss_dpo_finetune)
 
-        return loss, {"loss_mse": (w * loss_mse_raw).mean(), "loss_dpo_finetune": loss_dpo_finetune.mean()}
+        return loss, {"loss_mse": loss_mse_raw.mean(), "loss_dpo_finetune": loss_dpo_finetune.mean()}
 
 
     def _dpo_forward_kl_loss(self, batch: dict[str, Tensor], tune_batch: dict, timesteps: Tensor):
@@ -607,10 +605,14 @@ class DiffusionModel(nn.Module):
         pos_batch, neg_batch = tune_batch["pref"]
         trajectory = batch["action"]
 
-        # Use same sampled timesteps
-        # Assert batch sizes the same to allow this
-        assert pos_batch["action"].shape == trajectory.shape
+        # K chunks per pair fold into the batch dimension; the base batch stays (B, ...), so both
+        # terms of the logit below are (B, 1) after _unfold_sum.
+        pos_batch, k = self._fold_chunks(pos_batch)
+        neg_batch, _ = self._fold_chunks(neg_batch)
+        assert pos_batch["action"].shape == neg_batch["action"].shape
+        assert pos_batch["action"].shape[0] == trajectory.shape[0] * k
         assert pos_batch["action"].device == trajectory.device
+        t = timesteps.repeat_interleave(k)
 
         eps = torch.randn(trajectory.shape, device=trajectory.device)
         loss_mse_raw = self._compute_denoising_sq_error(batch, timesteps, eps, mask=self._padding_mask(batch))
@@ -618,18 +620,16 @@ class DiffusionModel(nn.Module):
         # Draw eps^+ and eps^- independently.
         eps_pos = torch.randn(pos_batch["action"].shape, device=trajectory.device)
         eps_neg = torch.randn(neg_batch["action"].shape, device=trajectory.device)
-        # Pref dataset contains full horizon trajectories so no mask needed
-        pos_mse_loss = self._compute_denoising_sq_error(pos_batch, timesteps, eps_pos)
-        neg_mse_loss = self._compute_denoising_sq_error(neg_batch, timesteps, eps_neg)
+        mask_pos, mask_neg = self._padding_mask(pos_batch), self._padding_mask(neg_batch)
+        pos_mse_loss = self._compute_denoising_sq_error(pos_batch, t, eps_pos, mask=mask_pos)
+        neg_mse_loss = self._compute_denoising_sq_error(neg_batch, t, eps_neg, mask=mask_neg)
 
-        # One term per preference pair, (B, 1).
-        # The timestep weight multiplies the per-pair loss.
-        loss_dpo_finetune = pos_mse_loss - neg_mse_loss
+        # One term per preference pair, (B, 1): the K chunks are summed BEFORE the sigmoid.
+        loss_dpo_finetune = self._unfold_sum(pos_mse_loss - neg_mse_loss, k)
         dpo = self.config.dpo_params
-        w = self._timestep_weight(timesteps)
-        loss = -w * F.logsigmoid(-dpo["rho"] * (loss_dpo_finetune + dpo["mu"] * loss_mse_raw - dpo["b"]))
+        loss = -F.logsigmoid(-dpo["rho"] * (loss_dpo_finetune + dpo["mu"] * loss_mse_raw - dpo["b"]))
 
-        return loss, {"loss_mse": (w * loss_mse_raw).mean(), "loss_dpo_finetune": (w * loss_dpo_finetune).mean()}
+        return loss, {"loss_mse": loss_mse_raw.mean(), "loss_dpo_finetune": loss_dpo_finetune.mean()}
 
     def _demo_loss(self, batch: dict[str, Tensor], tune_batch: dict, timesteps: Tensor):
         """
@@ -650,7 +650,7 @@ class DiffusionModel(nn.Module):
         assert demo_batch["action"].device == trajectory.device
 
         eps = torch.randn(trajectory.shape, device=trajectory.device)
-        loss_mse = self._timestep_weight(timesteps) * self._compute_denoising_sq_error(
+        loss_mse = self._compute_denoising_sq_error(
             batch, timesteps, eps, mask=self._padding_mask(batch)
         )
 
@@ -661,7 +661,7 @@ class DiffusionModel(nn.Module):
             device=trajectory.device,
         ).long()
         demo_eps = torch.randn(demo_batch["action"].shape, device=trajectory.device)
-        loss_demo_finetune = self._timestep_weight(demo_timesteps) * self._compute_denoising_sq_error(
+        loss_demo_finetune = self._compute_denoising_sq_error(
             demo_batch, demo_timesteps, demo_eps, mask=self._padding_mask(demo_batch)
         )
 
@@ -686,14 +686,46 @@ class DiffusionModel(nn.Module):
                 for b in (pos_batch, neg_batch):
                     assert set(b).issuperset({"observation.state", "action"})
                     assert "observation.images" in b or "observation.environment_state" in b or "observation.state" in b
-                    assert b["action"].shape[1] == self.config.horizon
-                    assert b["observation.state"].shape[1] == self.config.n_obs_steps
+                    # shape[-2], not shape[1]: a chunked pair item is (B, K, horizon, action_dim).
+                    assert b["action"].shape[-2] == self.config.horizon
+                    assert b["observation.state"].shape[-2] == self.config.n_obs_steps
             if "demo" in tune_batch:
                 demo_batch = tune_batch["demo"]
                 assert set(demo_batch).issuperset({"observation.state", "action"})
                 assert "observation.images" in demo_batch or "observation.environment_state" in demo_batch or "observation.state" in demo_batch
                 assert demo_batch["action"].shape[1] == self.config.horizon
                 assert demo_batch["observation.state"].shape[1] == self.config.n_obs_steps
+
+    @staticmethod
+    def _fold_chunks(side: dict[str, Tensor]) -> tuple[dict[str, Tensor], int]:
+        """
+        (B, K, ...) -> (B*K, ...) for every tensor in a preference side, returning K.
+
+        A pair item is K consecutive horizon-length chunks of one demonstration (see
+        PreferencePairDataset). Folding them into the batch dimension is what lets every existing
+        loss stay unchanged: the model scores B*K ordinary windows and `_unfold_sum` puts the K
+        back together afterwards. A non-chunked batch passes through untouched with K = 1, so every
+        maze and GMM config is bit-identical.
+        """
+        if side["action"].dim() != 4:
+            return side, 1
+        k = side["action"].shape[1]
+        return {key: (v.flatten(0, 1) if torch.is_tensor(v) else v) for key, v in side.items()}, k
+
+    @staticmethod
+    def _unfold_sum(x: Tensor, k: int) -> Tensor:
+        """
+        (B*K, 1) -> (B, 1), SUMMING the K chunks of each pair.
+
+        Sum, not mean, and it has to happen BEFORE the -log sigmoid: the preference is a statement
+        about whole trajectories, so one comparison per pair. A mean would make the comparison
+        scale-free and discard the fact that a longer disagreement is stronger evidence; averaging
+        after the nonlinearity would instead make it K independent per-chunk comparisons, which is
+        a different (and much weaker) claim about the data. The price is that the logit grows with
+        K -- between sqrt(K) if the chunks are independent and K if they agree -- which is exactly
+        what config.energy_beta / dpo_params["rho"] are recalibrated against.
+        """
+        return x.view(-1, k).sum(dim=1, keepdim=True) if k > 1 else x
 
     def _padding_mask(self, batch: dict[str, Tensor]) -> Tensor | None:
         """(B, horizon) mask of real (non-padded) actions, or None if config.do_mask_loss_for_padding is off."""
@@ -705,10 +737,6 @@ class DiffusionModel(nn.Module):
                 f"{self.config.do_mask_loss_for_padding=}."
             )
         return ~batch["action_is_pad"]
-
-    def _timestep_weight(self, timesteps: Tensor) -> Tensor:
-        """(B, 1) loss weight at the sampled timesteps (from `self.loss_weight`)."""
-        return extract(self.loss_weight, timesteps, (timesteps.shape[0], 1))
 
     def _distillation_points(self, batch: dict[str, Tensor], timesteps: Tensor, ref_model):
         """
@@ -795,7 +823,7 @@ class EBMWrapper(nn.Module):
     regresses against eps, so after training both have ||eps_hat|| ~ ||eps|| -- the FIELD scale does not
     depend on the mode. What differs is the energy VALUE: magnitude is bounded below by 0, product is not.
     Every consumer of the value compares differences (softplus(E_pos - E_neg) in
-    _compute_comparison_energy_loss, ranking in preference_scoring.policy_win_rate), so both work, but the
+    _energy_cross_entropy, ranking in preference_scoring.policy_win_rate), so both work, but the
     typical size of those differences differs and loss_energy is not comparable across modes.
     """
 
@@ -1102,29 +1130,35 @@ class EBMDiffusionModel(DiffusionModel):
         pos_batch, neg_batch = tune_batch["pref"]
         trajectory = batch["action"]
 
-        # Use same sampled timesteps
-        # Assert batch sizes the same to allow this
-        assert pos_batch["action"].shape == trajectory.shape
+        # K chunks per pair fold into the batch dimension; timesteps are drawn per PAIR and repeated
+        # across its chunks, so the K energies summed below are all read at the same noise level.
+        pos_batch, k = self._fold_chunks(pos_batch)
+        neg_batch, _ = self._fold_chunks(neg_batch)
+        assert pos_batch["action"].shape == neg_batch["action"].shape
+        assert pos_batch["action"].shape[0] == trajectory.shape[0] * k
         assert pos_batch["action"].device == trajectory.device
+        t_pref = timesteps.repeat_interleave(k)
 
-        w = self._timestep_weight(timesteps)
         if self.config.finetune_anchor == "distill":
             # _distillation_points asserts ref_model is not None, so a missing teacher fails loudly here.
             x_t, t_anchor, target, mask = self._distillation_points(batch, timesteps, ref_model)
-            loss_mse = self._timestep_weight(t_anchor) * self._compute_denoising_sq_error(
+            loss_mse = self._compute_denoising_sq_error(
                 batch, t_anchor, None, mask=mask, noisy_trajectory=x_t, target=target
             )
         else:
             eps = torch.randn(trajectory.shape, device=trajectory.device)
-            loss_mse = w * self._compute_denoising_sq_error(batch, timesteps, eps, mask=self._padding_mask(batch))
+            loss_mse = self._compute_denoising_sq_error(batch, timesteps, eps, mask=self._padding_mask(batch))
 
         # Draw the positive and negative noise INDEPENDENTLY, matching the DPO loss
-        # so both methods are compared under the same noise protocol. Timesteps stay
-        # shared across base/pos/neg -- that is what the shape assert protects.
+        # so both methods are compared under the same noise protocol.
         eps_pos = torch.randn(pos_batch["action"].shape, device=trajectory.device)
         eps_neg = torch.randn(neg_batch["action"].shape, device=trajectory.device)
-        # No mask needed when working with pref dataset
-        loss_energy_finetune = w * self._compute_comparison_energy_loss(pos_batch, neg_batch, eps_pos, eps_neg, timesteps)
+        energy_pos, energy_neg = self._pair_energies(pos_batch, neg_batch, eps_pos, eps_neg, t_pref)
+        # Sum the chunks BEFORE the cross entropy: one comparison per pair, between whole
+        # trajectories, not K independent comparisons between windows.
+        loss_energy_finetune = self._energy_cross_entropy(
+            self._unfold_sum(energy_pos, k), self._unfold_sum(energy_neg, k)
+        )
 
         loss = self.config.gradient_loss_weight * loss_mse + self.config.finetune_loss_weight * loss_energy_finetune
         return loss, {"loss_mse": loss_mse.mean(), "loss_energy_finetune": loss_energy_finetune.mean()}
@@ -1214,7 +1248,32 @@ class EBMDiffusionModel(DiffusionModel):
         return any(hw != tuple(config.crop_shape) for hw in image_hw)
 
     def _compute_comparison_energy_loss(self, pos_batch, neg_batch, eps_pos, eps_neg, timesteps, mask=None):
+        """Pair energies, then the cross entropy. The K = 1 path; preference finetuning calls the
+        two halves separately so it can sum over chunks in between."""
+        return self._energy_cross_entropy(
+            *self._pair_energies(pos_batch, neg_batch, eps_pos, eps_neg, timesteps, mask=mask)
+        )
+
+    def _energy_cross_entropy(self, energy_positive: Tensor, energy_negative: Tensor) -> Tensor:
         """
+        (B, 1) of -log sigmoid(beta * (E^- - E^+)), written as a 2-way cross entropy.
+
+        `beta` (config.energy_beta) is INSIDE the sigmoid and is the only knob that can move a
+        saturated pair back into the graded band |z| <~ 3: config.finetune_loss_weight multiplies
+        the result, so once sigma'(z) has collapsed it is scaling an already-dead gradient. ELF
+        needed this knob added; the DPO branch has always had it as dpo_params["rho"]. It matters
+        now because _unfold_sum multiplies the logit by between sqrt(K) and K, so the beta = 1 that
+        happened to be right at K = 1 is off by up to 15x at K = 15.
+        """
+        energy_stack = torch.cat([energy_positive, energy_negative], dim=-1)
+        target = torch.zeros(energy_positive.size(0), device=energy_stack.device, dtype=torch.long)
+        beta = self.config.energy_beta
+        return F.cross_entropy(-beta * energy_stack, target, reduction='none')[:, None]
+
+    def _pair_energies(self, pos_batch, neg_batch, eps_pos, eps_neg, timesteps, mask=None):
+        """
+        (E^+, E^-), each (B, 1): the energy of the noised winner and loser at the SAME timesteps.
+
         eps_pos / eps_neg are passed explicitly rather than derived from one draw, so the
         caller decides the relationship between them:
           - preference finetuning draws them INDEPENDENTLY (matching the DPO branch, so the
@@ -1222,6 +1281,10 @@ class EBMDiffusionModel(DiffusionModel):
           - landscape supervision passes `eps` and `eps * neg_eps_weight` from the SAME
             draw, because there the "negative" is definitionally this trajectory at
             higher noise -- independent draws would make it a different sample entirely.
+
+        `mask` is the already-concatenated (2B, horizon) mask. Left None, it is derived from the two
+        batches, which is a no-op wherever nothing is copy-padded (every current pair set) and stops
+        padded actions entering the energy sum where something is.
         """
         global_cond_pos = self._prepare_global_conditioning(pos_batch)
         global_cond_neg = self._prepare_global_conditioning(neg_batch)
@@ -1230,6 +1293,10 @@ class EBMDiffusionModel(DiffusionModel):
         # the check is skipped. Robosuite's crop equals its image (a no-op crop), so it is still checked there.
         if not self._random_crop_in_use():
             assert torch.equal(global_cond_pos, global_cond_neg), "Global conditions of pref comparisons must match"
+
+        if mask is None:
+            mask_pos, mask_neg = self._padding_mask(pos_batch), self._padding_mask(neg_batch)
+            mask = None if mask_pos is None else torch.cat([mask_pos, mask_neg], dim=0)
 
         positive_trajs = pos_batch["action"]
         negative_trajs = neg_batch["action"]
@@ -1243,13 +1310,7 @@ class EBMDiffusionModel(DiffusionModel):
         timesteps_concat = torch.cat([timesteps, timesteps], dim=0)
         energy = self.model(traj_concat, timesteps_concat, global_cond=global_cond_concat, return_energy=True, mask=mask)
 
-        # Compute cross entropy loss 
-        energy_positive, energy_negative = torch.chunk(energy, 2, 0)
-        energy_stack = torch.cat([energy_positive, energy_negative], dim=-1)
-        target = torch.zeros(energy_positive.size(0)).to(energy_stack.device)
-        loss_energy_contrastive = F.cross_entropy(-1 * energy_stack, target.long(), reduction='none')[:, None]
-
-        return loss_energy_contrastive
+        return torch.chunk(energy, 2, 0)
 
 
 class EBMDiffusionPolicy(DiffusionPolicy):
@@ -1332,11 +1393,14 @@ class EBMDiffusionPolicy(DiffusionPolicy):
                    seed: int | None = DEFAULT_ENERGY_SEED, return_grad: bool = False):
         observation_batch = self.normalize_inputs(observation_batch)
         action_batch = self.normalize_targets(action_batch)
-        # TODO: image observations are not stacked here (unlike run_inference/forward), so get_energy does not yet support image-conditioned policies.
-        # if len(self.expected_image_keys) > 0: #TODO: Update if necessary 
-        #     observation_batch["observation.images"] = torch.stack(
-        #         [observation_batch[k] for k in self.expected_image_keys], dim=-4
-        #     )
+        # Stack the per-camera keys into observation.images, exactly as run_inference and
+        # _prepare_batch do. _prepare_global_conditioning reads that key and nothing else, so
+        # without this an image-conditioned policy raised KeyError: 'observation.images' and
+        # energy scoring was maze/GMM-only.
+        if len(self.expected_image_keys) > 0:
+            observation_batch["observation.images"] = torch.stack(
+                [observation_batch[k] for k in self.expected_image_keys], dim=-4
+            )
         # get_traj_energies(self, trajectories: Tensor, t: int, global_cond: Tensor | None = None, mask: Tensor | None = None):
         trajectory = action_batch["action"]
         return self.diffusion.get_traj_energies(trajectory, t, observation_batch, mask=mask,
@@ -1428,7 +1492,12 @@ class DiffusionRgbEncoder(nn.Module):
             self.do_crop = True
             # Always use center crop for eval
             self.center_crop = torchvision.transforms.CenterCrop(config.crop_shape)
-            if config.crop_is_random:
+            # A frozen encoder gets the center crop in training too: with no gradient reaching it,
+            # a random crop only adds variance to the conditioning that the preference comparison
+            # has to see through. config.crop_is_random is left alone, because it also gates the
+            # global_cond equality assert in _pair_energies -- which must stay OFF for robot pairs,
+            # whose two sides are different demonstrations and so differ by design, frozen or not.
+            if config.crop_is_random and not config.freeze_rgb_encoder:
                 self.maybe_random_crop = torchvision.transforms.RandomCrop(config.crop_shape)
             else:
                 self.maybe_random_crop = self.center_crop

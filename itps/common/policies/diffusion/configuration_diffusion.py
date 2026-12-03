@@ -163,6 +163,13 @@ class DiffusionConfig:
 
     # Loss computation
     do_mask_loss_for_padding: bool = False
+    # Hold the visual encoder at the base policy's weights, and give it a CENTER crop in training
+    # so its conditioning is deterministic. Preference pairs are two different demonstrations, so a
+    # trainable encoder can separate winner from loser by drifting its FEATURES instead of moving
+    # the energy, and the random crop adds noise to a comparison whose signal is already small.
+    # Note train_only_FiLM already implies this (freeze_nonFiLM freezes everything, then unfreezes
+    # only cond_encoder); this flag is for the full-UNet arms, where nothing else holds it still.
+    freeze_rgb_encoder: bool = False
     gradient_loss_weight: float = 1
     # How the scalar energy is built from the UNet output s (ebm_diffusion only; ignored by the plain
     # policy, which has no EBMWrapper). "magnitude" is sum(s^2); "product" is the inner-product form
@@ -179,6 +186,12 @@ class DiffusionConfig:
     hard_negative: bool = False
     finetune_energy_landscape: bool = False
     finetune_loss_weight: float = 0
+    # Logit scale for the energy comparison: loss = -log sigmoid(energy_beta * (E^- - E^+)).
+    # INSIDE the sigmoid, unlike finetune_loss_weight, which multiplies the result -- so this is the
+    # only knob that can rescue a pair whose logit has saturated. The DPO analogue is
+    # dpo_params["rho"]. 1.0 reproduces every run before 2026-12; it has to be recalibrated when a
+    # pair item carries K > 1 chunks, because the chunk sum multiplies the logit by up to K.
+    energy_beta: float = 1.0
     finetune_dpo: bool = False
     finetune_dpo_forward_kl: bool = False
     # finetune_dpo reads "B"; finetune_dpo_forward_kl reads "rho"/"mu"/"b".

@@ -133,6 +133,11 @@ def main():
         todo = [todo[0]] if args.only == "elf" else [todo[1]]
     want_base = args.base and not args.skip_grad_ratio
     for tag, ckpt, energy in todo:
+        # Re-seed PER METHOD, not once at startup. Otherwise the second method inherits whatever RNG
+        # state the first left behind, so its numbers depend on whether --skip-grad-ratio was passed:
+        # rho0 read 652 on the full run and 1089 on the fast one, purely from that. ELF runs first
+        # and was bit-identical across both, which is what localized it.
+        torch.manual_seed(args.seed)
         print(f"\n=== {tag}\n    {ckpt}")
         cfg, policy, pairs, base = build(ckpt, args.pos, args.neg,
                                          args.base if want_base else [], dev,

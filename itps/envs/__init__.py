@@ -19,9 +19,13 @@ def get_env(name: str) -> Environment:
         from itps.envs.robosuite.robosuite_env import RobosuiteEnv
 
         return RobosuiteEnv()
+    elif name == "real_robot":
+        from itps.envs.real_robot.real_robot_env import RealRobotEnv
+
+        return RealRobotEnv()
     raise NotImplementedError(f"No environment registered under {name!r}.")
 
 
 def is_registered(name: str) -> bool:
     """Whether `name` is one of our environments (as opposed to a gym env LeRobot rolls out)."""
-    return name in ("gmm", "maze2d", "robosuite")
+    return name in ("gmm", "maze2d", "robosuite", "real_robot")

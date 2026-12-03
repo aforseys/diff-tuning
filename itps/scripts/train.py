@@ -80,7 +80,10 @@ def make_optimizer_and_scheduler(cfg, policy, train_FiLM_only=False):
         if train_FiLM_only:
             trainable_params = policy.freeze_nonFiLM()
         else:
-            trainable_params = policy.diffusion.parameters()
+            # Filter on requires_grad so freeze_rgb_encoder actually removes the encoder from the
+            # optimizer. Adam already skips a param whose .grad is None, so this is a no-op for every
+            # config that freezes nothing -- which, before freeze_rgb_encoder, was all of them.
+            trainable_params = [p for p in policy.diffusion.parameters() if p.requires_grad]
         optimizer = torch.optim.Adam(
                     trainable_params,
                     cfg.training.lr,
@@ -330,8 +333,17 @@ def train(cfg: DictConfig, out_dir: str | None = None, job_name: str | None = No
     if finetune:
         n_queries = cfg.training.get('n_queries', None)
         if finetune_type in ["finetune_energy_landscape", "finetune_dpo", "finetune_dpo_forward_kl"]:
+            # n_chunks > 1 (or random_offset) splits each preference trajectory into K
+            # consecutive horizon-length windows at a shared random start. Needed wherever the
+            # horizon is a small fraction of an episode: on maze a 64-step horizon WAS the
+            # episode, on the robot a 16-step horizon is 6% of one, so K=1 would compare the
+            # first 16 frames of two demos that are still identical there. Defaults reproduce
+            # the old call exactly, so every maze/GMM config is unchanged.
             pref_tune_dataset = PreferencePairDataset(
                 offline_dataset['pos'], offline_dataset['neg'], n_queries=n_queries,
+                n_chunks=cfg.training.get('pref_n_chunks', 1),
+                chunk_stride=cfg.training.get('pref_chunk_stride', cfg.policy.horizon),
+                random_offset=cfg.training.get('pref_random_offset', False),
             )
         elif finetune_type == 'finetune_demos':
             demo_tune_dataset = offline_dataset['demo']
@@ -491,6 +503,15 @@ def train(cfg: DictConfig, out_dir: str | None = None, job_name: str | None = No
                 f"finetune_type='{finetune_type}' requires 'train_only_FiLM' to be explicitly set in the config."
             )
 
+    # Before make_optimizer_and_scheduler, so the frozen params never enter the optimizer at all.
+    # The encoder also switches to a center crop (DiffusionRgbEncoder.__init__), so its conditioning
+    # is deterministic -- see configuration_diffusion.freeze_rgb_encoder for why both halves matter.
+    if cfg.policy.get("freeze_rgb_encoder", False):
+        assert hasattr(policy.diffusion, "rgb_encoder"), \
+            "freeze_rgb_encoder is set, but this policy has no rgb_encoder (no image inputs)"
+        policy.diffusion.rgb_encoder.requires_grad_(False)
+        logging.info("froze rgb_encoder: no gradient, center crop in training")
+
     optimizer, lr_scheduler = make_optimizer_and_scheduler(cfg, policy, train_FiLM_only=train_FiLM_only)
     grad_scaler = GradScaler(enabled=cfg.use_amp)
 
@@ -641,19 +662,23 @@ def train(cfg: DictConfig, out_dir: str | None = None, job_name: str | None = No
         # repeated shuffled passes over the pair set (replacement=False), so every pair
         # is seen equally often and batches are always full cfg.training.batch_size --
         # keeping batch size decoupled from n_queries, which the DPO/energy losses
-        # require anyway (see the `pos_batch["action"].shape == trajectory.shape` assert).
+        # require anyway (they assert the pref batch is the base batch's size times K).
         pref_sampler = torch.utils.data.RandomSampler(
             pref_tune_dataset,
             replacement=False,
             num_samples=cfg.training.batch_size * cfg.training.offline_steps,
         )
+        # At K=1 PreferencePairDataset assembles every item in __init__, so workers would only
+        # pickle a fixed cache across a process boundary: collating inline costs a few ms a step
+        # and frees processes for the base loader, the binding constraint under Supercloud's NTPP
+        # budget. In chunked mode there is no cache -- the offset is redrawn every __getitem__ and
+        # each item reads K image windows per side -- so that I/O lands inside the training step
+        # unless workers run ahead of it.
+        pref_workers = cfg.training.num_workers if pref_tune_dataset._chunked else 0
         pref_tune_dataloader = torch.utils.data.DataLoader(
             pref_tune_dataset,
-            # PreferencePairDataset assembles every item in __init__, so workers here would
-            # only pickle a fixed cache across a process boundary. Collating inline costs a
-            # few ms a step and frees num_workers processes for the base loader, which is
-            # the binding constraint under Supercloud's NTPP budget.
-            num_workers=0,
+            num_workers=pref_workers,
+            persistent_workers=pref_workers > 0,
             batch_size=cfg.training.batch_size,
             sampler=pref_sampler,
             pin_memory=device.type != "cpu",

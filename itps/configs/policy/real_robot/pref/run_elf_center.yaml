@@ -1,0 +1,139 @@
+# @package _global_
+# ELF preference fine-tuning on the cup task -- the CENTRE cell of the sweep, and the smoke config.
+#
+# Doubles as the smoke test: run it with training.offline_steps=20 training.eval_freq=10 and it
+# exercises everything the 22-run wave needs -- the chunked pair loader, the folded energy loss,
+# the distill anchor, the frozen encoder, and the new real_robot eval -- in a few minutes.
+#
+# PARAMETERS COME FROM THE STEP-0 CALIBRATION (data/real_robot/pairs/calibration.json, 2026-12-03),
+# not from the maze sweep, because neither scale transfers:
+#   energy_beta 0.0578   = 2 / median|S- - S+|, where the median is 34.6 ENERGY units summed over
+#                          K=15 chunks. Puts the median pair at |z| = 2 with 1% of pairs saturated
+#                          (|z| > 6). Maze never needed this knob: at K=1 beta=1 landed in band by
+#                          accident of scale, and summing 15 chunks moves the logit by sqrt(K) to K.
+#   finetune_loss_weight 0.023
+#                        = w0, the measured |grad anchor| / |grad pref| ratio (1.72 / 73.9). This
+#                          is PARITY between the two terms, not a preference strength. Maze's 2.0
+#                          would put the preference term ~90x above the anchor here.
+#   batch_size 16        = 15.5 GB peak of a 32 GB V100, measured. B=32 fits at 29.0 GB but leaves
+#                          nothing for the anchor, the teacher rollout or eval. B is in PAIRS, and
+#                          each pair costs K=15 chunks on BOTH sides -- 480 windows a step.
+#   offline_steps 1000   = 160 pair-epochs (100 pairs, batch 16), matching what maze's winner saw
+#                          (32 pairs x 500 steps / 100). Steps have to scale with 1/batch_size
+#                          because lr_scheduler: cosine is NOT prefix-consistent -- step 500 of a
+#                          1000-step run is not step 500 of a 500-step run.
+#
+# At step 0 the base reads frac_correctly_ordered 0.36 overall, but that aggregate is not uniform:
+# by pair type it is e3>e1 0.22, e2>e1 0.29, e3>e2 0.58 (calibration 2026-12-03). The e1 pairs
+# carry a truncation artifact -- both sides are cut to min(T), e1 runs ~40 frames longer with no
+# overlap, so an e1 loser stops mid-carry while the winner completes through lower+release. The
+# energy offset is a near-constant -26 whenever e1 is the loser, regardless of which shelf wins.
+# Recorded here as a known property of this pair set, NOT acted on: the set is unchanged.
+defaults:
+  - /policy/real_robot/cmd_labels/run_ebm_visual_cmd
+  - _self_
+
+config_name: null           # filled by run_job.py
+condition_type: unconditional
+
+dataset_root:
+  # A DICT, not a list: train.py's `finetune` switch keys off this being a mapping.
+  pos: data/real_robot/pairs/cup_pref_train_winners.hdf5
+  neg: data/real_robot/pairs/cup_pref_train_losers.hdf5
+  # The anchor takes its CONDITIONING from the base batch, so this is where the distillation is
+  # supervised. Both cup files, matching what the teacher was finetuned on.
+  base:
+    - data/real_robot/cup_multi_shelf_cmd.hdf5
+    - data/real_robot/cup_shifted_middle_cmd.hdf5
+
+pretrained_policy_path: 'data/real_robot/distill/2026.11.30/02.19.59_real_robot_distill_magnitude_scratch_ft_cmd/checkpoints/400000/pretrained_model'
+teacher_policy_path: 'data/real_robot/finetune/2026.11.26/20.29.06_real_robot_diffusion_demos120_cmd/checkpoints/020000/pretrained_model'
+
+# BOTH REQUIRED, AND NOT DEFAULTS. train.py copies the teacher's rgb_encoder whenever a
+# teacher_policy_path is set and init_encoder_from_teacher is absent (it defaults to True). On a
+# distill run that is right; here it would overwrite the 400k ELF base's encoder with the DP
+# teacher's before the first step, discarding the base this run is supposed to fine-tune -- and it
+# would do it silently, with a plausible loss curve. The teacher is here ONLY to supply eps targets
+# for the distill anchor.
+init_from_teacher: false
+init_encoder_from_teacher: false
+
+hydra:
+  run:
+    dir: data/real_robot/pref/${now:%Y.%m.%d}/${hydra.job.name}
+  job:
+    name: ${now:%H.%M.%S}_${env.name}_elf_pref_cup_cmd
+
+wandb:
+  project: "real-robot-pref"
+
+training:
+  offline_steps: 1000
+  eval_freq: 50              # = lr_warmup_steps, so the drift baseline is taken at the end of the
+                             # warmup ramp, where the policy has barely moved
+  save_freq: 1000            # final model only
+  log_freq: 10
+  batch_size: 16
+  num_workers: 8             # 1 main + 8 base + 8 pref = 17 of 20 cores at NTPP 20
+  lr: 1.0e-5
+  lr_scheduler: cosine
+  lr_warmup_steps: 100
+  n_queries: 100             # cap the preference pairs used for training
+
+  # K consecutive horizon-length windows per pair, at ONE shared random offset per __getitem__.
+  # 15 x 16 = 240 rows, which is what gen_cup_pairs' --span reserved. Shared offset matters: the
+  # two demos are behaviourally identical until ~frame 150, so aligned chunks cancel in the energy
+  # difference and misaligned ones inject noise into 2/3 of the comparison.
+  pref_n_chunks: 15
+  pref_chunk_stride: 16
+  pref_random_offset: true
+
+  train_only_FiLM: false     # full UNet; the encoder is held still by freeze_rgb_encoder instead
+
+  # EMA OFF for preference fine-tuning: it averages away exactly the small, deliberate weight
+  # movement this run is trying to measure, and the checkpoint would report the average rather
+  # than what the preference term did.
+  ema:
+    enable: false
+
+eval:
+  heldout_pos: data/real_robot/pairs/cup_pref_heldout_winners.hdf5
+  heldout_neg: data/real_robot/pairs/cup_pref_heldout_losers.hdf5
+  n_pairs: 100
+  # The shelves only separate at ~frame 150, not at the frame-93 branch: a nearest-centroid
+  # classifier reads 16-18% (BELOW the 33% chance line) over 94-150, 67% over 150-166, and 100%
+  # over 158-174. Measuring shelf share any earlier scores noise.
+  branch_frame: 158
+  branch_frame_end: 174
+  pre_branch_end: 150        # guardrail window: no preference signal exists before this
+  n_obs: 128
+  n_pre_branch: 256
+  batch_size: 4
+  methods: ['ired', 'ddim']
+  opt_params: [{'n_opt': 1, 't_subset': 5, 'denoise': True}]
+
+policy:
+  name: ebm_diffusion
+
+  finetune_energy_landscape: true
+  finetune_anchor: distill   # this base was distilled, so the anchor is the distillation loss
+  distill_sampler: teacher_rollout
+  distill_target: teacher_eps
+  energy_mode: magnitude
+  timestep_support: all
+
+  energy_beta: 0.0578        # INSIDE the sigmoid; see the header
+  finetune_loss_weight: 0.023
+  gradient_loss_weight: 1.0
+
+  # The contrastive landscape term belongs to pretraining, not to preference tuning.
+  supervise_energy_landscape: false
+  energy_landscape_loss_weight: 0.0
+
+  # Hold the encoder at the base policy's weights, with a deterministic centre crop. Preference
+  # pairs are two DIFFERENT demonstrations, so a trainable encoder can separate them by drifting
+  # its features instead of moving the energy -- and a random crop adds variance to a comparison
+  # whose signal is already small.
+  freeze_rgb_encoder: true
+
+  do_mask_loss_for_padding: True
