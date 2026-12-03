@@ -27,7 +27,7 @@ Run on a machine that has the checkpoints. Example:
     --neg data/real_robot/pairs/cup_pref_train_losers.hdf5 \
     --base data/real_robot/cup_cmd_demos/cup_multi_shelf_cmd.hdf5 data/real_robot/cup_cmd_demos/cup_shifted_middle_cmd.hdf5
 """
-import argparse, json, time
+import argparse, collections, json, time
 from pathlib import Path
 
 import torch
@@ -159,6 +159,7 @@ def main():
             "median_abs_delta": med, "mean_delta": d.mean().item(),
             "frac_correctly_ordered": (d > 0).float().mean().item(),
             name: scale,
+            "by_type": results_types,
             "saturation": {str(mult): {"median_abs_z": (scale * mult * d).abs().median().item(),
                                        "frac_gt_6": ((scale * mult * d).abs() > 6).float().mean().item()}
                            for mult in (0.25, 1.0, 4.0)},
@@ -167,6 +168,29 @@ def main():
         save()
         print(f"    S- - S+ : median|.| {med:.6g}   mean {d.mean():+.6g}   "
               f"frac correctly ordered {(d > 0).float().mean():.2f}")
+
+        # Per pair TYPE. The aggregate alone cannot tell "the base has no preference" (0.5) from
+        # "the base is anti-correlated with ours" (<0.5) from "the base reads trajectory LENGTH":
+        # e1 runs ~40 frames longer than e3 with zero overlap, and both sides of a pair are
+        # truncated to min(T), so in an e3>e1 pair the loser is cut off mid-carry while the winner
+        # completes. `e3>e2` is the only type with no duration difference -- if the three types
+        # disagree, the aggregate is measuring duration, not shelf.
+        man_path = Path(str(args.pos).replace("_winners.hdf5", "_manifest.json"))
+        if man_path.exists():
+            kinds = [m["type"] for m in json.loads(man_path.read_text())[: len(d)]]
+            by_type = collections.defaultdict(list)
+            for kind, val in zip(kinds, d.tolist(), strict=True):
+                by_type[kind].append(val)
+            results_types = {}
+            for kind in sorted(by_type):
+                v = torch.tensor(by_type[kind])
+                results_types[kind] = {"n": len(v), "frac_correctly_ordered": float((v > 0).float().mean()),
+                                       "median_abs_delta": float(v.abs().median()),
+                                       "mean_delta": float(v.mean())}
+                print(f"      {kind:8s} n={len(v):3d}  ordered {(v > 0).float().mean():.2f}  "
+                      f"median|.| {v.abs().median():.6g}  mean {v.mean():+.6g}")
+        else:
+            results_types = {}
         print(f"    {name} = 2 / median|.| = {scale:.6g}      (maze rho = 500)")
         for m in (0.25, 1.0, 4.0):
             z = (scale * m) * d
