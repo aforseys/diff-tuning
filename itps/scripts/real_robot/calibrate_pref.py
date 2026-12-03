@@ -159,7 +159,6 @@ def main():
             "median_abs_delta": med, "mean_delta": d.mean().item(),
             "frac_correctly_ordered": (d > 0).float().mean().item(),
             name: scale,
-            "by_type": results_types,
             "saturation": {str(mult): {"median_abs_z": (scale * mult * d).abs().median().item(),
                                        "frac_gt_6": ((scale * mult * d).abs() > 6).float().mean().item()}
                            for mult in (0.25, 1.0, 4.0)},
@@ -175,9 +174,21 @@ def main():
         # truncated to min(T), so in an e3>e1 pair the loser is cut off mid-carry while the winner
         # completes. `e3>e2` is the only type with no duration difference -- if the three types
         # disagree, the aggregate is measuring duration, not shelf.
+        # Never let the manifest take the run down: it is a diagnostic, and by the time we read it
+        # the expensive part (every pair scored on a GPU) is already done. A `--pos` that does not
+        # follow the `_winners.hdf5` naming makes this path resolve to the hdf5 itself, which
+        # exists and is not JSON -- which is exactly how this crashed in testing.
         man_path = Path(str(args.pos).replace("_winners.hdf5", "_manifest.json"))
-        if man_path.exists():
-            kinds = [m["type"] for m in json.loads(man_path.read_text())[: len(d)]]
+        manifest = None
+        if man_path.suffix == ".json" and man_path.exists():
+            try:
+                manifest = json.loads(man_path.read_text())
+            except (json.JSONDecodeError, OSError) as exc:
+                print(f"    (manifest {man_path} unreadable: {exc}; per-type breakdown skipped)")
+        else:
+            print(f"    (no manifest at {man_path}; per-type breakdown skipped)")
+        if manifest is not None:
+            kinds = [m["type"] for m in manifest[: len(d)]]
             by_type = collections.defaultdict(list)
             for kind, val in zip(kinds, d.tolist(), strict=True):
                 by_type[kind].append(val)
@@ -189,8 +200,8 @@ def main():
                                        "mean_delta": float(v.mean())}
                 print(f"      {kind:8s} n={len(v):3d}  ordered {(v > 0).float().mean():.2f}  "
                       f"median|.| {v.abs().median():.6g}  mean {v.mean():+.6g}")
-        else:
-            results_types = {}
+            results[key]["by_type"] = results_types
+            save()
         print(f"    {name} = 2 / median|.| = {scale:.6g}      (maze rho = 500)")
         for m in (0.25, 1.0, 4.0):
             z = (scale * m) * d
