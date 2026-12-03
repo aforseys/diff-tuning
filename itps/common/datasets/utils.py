@@ -711,7 +711,7 @@ class PreferencePairDataset(torch.utils.data.Dataset):
     """
 
     def __init__(self, pos_ds, neg_ds, n_queries=None, n_chunks=1, chunk_stride=None,
-                 random_offset=False):
+                 random_offset=False, offset_mode=None):
         assert len(pos_ds) == len(neg_ds), \
             f"Positive ({len(pos_ds)}) and negative ({len(neg_ds)}) datasets must be same length."
         self.pos_ds = pos_ds
@@ -743,7 +743,13 @@ class PreferencePairDataset(torch.utils.data.Dataset):
         self.n_chunks = int(n_chunks)
         self.chunk_stride = int(chunk_stride) if chunk_stride is not None else 0
         self.random_offset = bool(random_offset)
-        self._chunked = self.n_chunks > 1 or self.random_offset
+        # Where the shared offset s sits. None = the original behaviour (uniform over [0, max_offset]
+        # if random_offset, else 0). "end" pins s = max_offset so the window ends on the episode's
+        # last row; "alternate" picks 0 or max_offset per item, so half the comparisons include the
+        # end of the trajectory and half the start.
+        assert offset_mode in (None, "start", "end", "alternate"), f"bad offset_mode {offset_mode!r}"
+        self.offset_mode = offset_mode
+        self._chunked = self.n_chunks > 1 or self.random_offset or offset_mode is not None
 
         if self._chunked:
             assert self.chunk_stride > 0, \
@@ -799,7 +805,14 @@ class PreferencePairDataset(torch.utils.data.Dataset):
         start_idx = int(self.start_indices[idx].item())
         # torch's RNG is reseeded per DataLoader worker, so workers draw different offsets.
         max_off = self.max_offsets[idx]
-        s = int(torch.randint(0, max_off + 1, (1,)).item()) if self.random_offset else 0
+        if self.offset_mode == "end":
+            s = max_off
+        elif self.offset_mode == "alternate":
+            s = max_off if int(torch.randint(0, 2, (1,)).item()) else 0
+        elif self.offset_mode == "start":
+            s = 0
+        else:
+            s = int(torch.randint(0, max_off + 1, (1,)).item()) if self.random_offset else 0
         pos, neg = [], []
         for k in range(self.n_chunks):
             row = start_idx + s + k * self.chunk_stride

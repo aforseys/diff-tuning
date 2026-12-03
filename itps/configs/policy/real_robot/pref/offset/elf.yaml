@@ -1,0 +1,49 @@
+# @package _global_
+# ELF, BEST SWEEP CELL, x 2 offset modes. 2 runs.
+#
+# Everything is held at the cell that won the 2026-12-03 sweep on shelf share -- energy_beta 0.01,
+# finetune_loss_weight 2, train_only_FiLM true -- because that cell had the best preference adherence
+# by a wide margin and was confirmed on the robot: bottom shelf every time, smooth, IRED fast enough.
+# The ONE thing that varies is where the preference window sits in the trajectory.
+#
+# WHY: on the robot that cell reached the bottom shelf and then would not let go of the cup. The
+# `release` phase is the final 36 frames of a demo, and at the sweep's offsets only 1 of the 15 chunk
+# observations landed inside it (2 at the maximum offset), so the end of the trajectory barely
+# entered the comparison. pref_offset_mode moves the shared offset s:
+#   end        s = max_offset        -- the window always ends on the episode's last row
+#   alternate  s = 0 or max_offset   -- half the samples cover the end, half the start
+# The sweep ran with neither set, i.e. s uniform over [0, max_offset].
+#
+# Chunking is UNCHANGED at 15 x 16 = 240 rows. Only the offset moves, so these runs stay directly
+# comparable to the sweep's own cells.
+#
+# Read the new release_* metrics to pick between them; see itps/envs/real_robot/eval.py.
+# release_margin is in ENERGY units here and denoising-error units in the FKPD arm, so compare it
+# within an arm only. release_rate and release_width_max are in metres and compare across both.
+#
+# Expand with:
+#   python scripts/generate_configs.py \
+#       --config configs/policy/real_robot/pref/offset/elf.yaml \
+#       --out_dir configs/policy/real_robot/pref/offset/elf/
+defaults:
+  - /policy/real_robot/pref/run_elf_mid
+  - _self_
+
+policy:
+  energy_beta: 0.01
+  finetune_loss_weight: 2
+
+training:
+  train_only_FiLM: true
+
+sweep:
+  training:
+    pref_offset_mode: ['end', 'alternate']
+
+wandb:
+  enable: true
+  project: "real-robot-pref"
+
+hydra:
+  job:
+    name: elf_best_off${training.pref_offset_mode}_${now:%H.%M.%S}

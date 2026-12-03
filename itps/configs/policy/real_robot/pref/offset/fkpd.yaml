@@ -1,0 +1,42 @@
+# @package _global_
+# FKPD, BEST SWEEP CELL, x 2 offset modes. 2 runs.
+#
+# The DP-side counterpart of offset/elf.yaml, on the same pairs, the same K, the same batch, the same
+# step count and the same two offset modes, so the two arms still differ only in the objective.
+# Held at the cell that won the 2026-12-03 sweep: rho 250, mu 0.05, train_only_FiLM true.
+#
+# Note both of those sat on the LOW edge of their grid axes, and since the anchor enters as rho*mu,
+# 250 x 0.05 = 12.5 was the minimum anchor weight in the whole sweep. The edges are not chased here:
+# the robot rollout said the policy was if anything over-moved rather than under-moved, so there is no
+# reason to push further in that direction, and this round varies the window instead.
+#
+# See offset/elf.yaml for what pref_offset_mode does and why. Chunking is UNCHANGED at 15 x 16.
+#
+# Expand with:
+#   python scripts/generate_configs.py \
+#       --config configs/policy/real_robot/pref/offset/fkpd.yaml \
+#       --out_dir configs/policy/real_robot/pref/offset/fkpd/
+defaults:
+  - /policy/real_robot/pref/run_fkpd_mid
+  - _self_
+
+policy:
+  dpo_params:
+    rho: 250
+    mu: 0.05
+    b: 0
+
+training:
+  train_only_FiLM: true
+
+sweep:
+  training:
+    pref_offset_mode: ['end', 'alternate']
+
+wandb:
+  enable: true
+  project: "real-robot-pref"
+
+hydra:
+  job:
+    name: fkpd_best_off${training.pref_offset_mode}_${now:%H.%M.%S}

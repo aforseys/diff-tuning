@@ -1,0 +1,18 @@
+# @package _global_
+defaults:
+- /policy/real_robot/pref/run_fkpd_mid
+- _self_
+policy:
+  dpo_params:
+    rho: 250
+    mu: 0.05
+    b: 0
+training:
+  train_only_FiLM: true
+  pref_offset_mode: end
+wandb:
+  enable: true
+  project: real-robot-pref
+hydra:
+  job:
+    name: fkpd_best_off${training.pref_offset_mode}_${now:%H.%M.%S}

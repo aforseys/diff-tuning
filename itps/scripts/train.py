@@ -350,6 +350,7 @@ def train(cfg: DictConfig, out_dir: str | None = None, job_name: str | None = No
                 n_chunks=cfg.training.get('pref_n_chunks', 1),
                 chunk_stride=cfg.training.get('pref_chunk_stride', cfg.policy.horizon),
                 random_offset=cfg.training.get('pref_random_offset', False),
+                offset_mode=cfg.training.get('pref_offset_mode', None),
             )
         elif finetune_type == 'finetune_demos':
             demo_tune_dataset = offline_dataset['demo']

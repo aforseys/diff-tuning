@@ -41,6 +41,32 @@ The five metrics, and what each is for:
                       calibration check: a run whose logits have saturated has a dead gradient and
                       its final weights say nothing about whether the hyperparameters were good.
 
+  release_*           Does the policy still OPEN THE GRIPPER at the end of the trajectory? Added
+                      2026-12-03 after a robot rollout of the best ELF cell went to the bottom shelf
+                      every time, smoothly, and then held the cup instead of releasing it.
+                      Two independent halves, because they fail for different reasons:
+                        release_width_max/<s>, release_rate/<s>  BEHAVIOUR. Condition on rows inside
+                          the demos' own `release` phase, sample a plan, and read its gripper-width
+                          channel. `release_width_demo` is the same statistic on the demonstrated
+                          chunk, so it is the target to read the other two against; a policy that
+                          never opens sits at the holding width (~0.019 m) against a demo ~0.084 m.
+                        release_margin  ENERGY. Score the demonstrated releasing chunk against a
+                          counterfactual copy of itself with the width HELD at its first value --
+                          i.e. "sits there" -- at the same observation, same timestep, same noise.
+                          Positive means the landscape still prefers releasing.
+                      The split is the point. Margin good + rate bad means the energy still knows and
+                      the SAMPLER is not finding it, which `opt_params` fixes at inference for free.
+                      Margin bad means the preference term really did bury the release, and only
+                      training changes it. Measured on the cup demos, `release` is a 36-frame phase
+                      ending at the episode end, and the K=15 x stride-16 training window covers only
+                      53-63% of it at offset 0 (97% at max offset), which is the suspected cause.
+
+                      Every key is also broken out per shelf (`..._e1`, `_e2`, `_e3`), over rows taken
+                      from BOTH sides of each pair -- e1 is never a winner, so it appears only as a
+                      loser. `release_width_demo_<s>` is what makes the e1 column readable: see
+                      _release_metrics for why a loser's tail can be the truncation point rather than
+                      a release, and how that shows up in the demonstrated width.
+
 Determinism matters more than coverage here, since the numbers are compared ACROSS checkpoints:
 `random_offset=False` pins every pair's window to s = 0, and every noise draw is seeded.
 """
@@ -54,6 +80,7 @@ from omegaconf import OmegaConf
 
 from itps.common.datasets.factory import make_dataset
 from itps.common.datasets.utils import PreferencePairDataset
+from itps.envs.real_robot.execution import N_JOINTS, OPEN_ABOVE_M
 
 # `train.py` calls `get_env(cfg.env.name).evaluate(...)`, constructing a FRESH env object every
 # eval, so an instance attribute cannot cache anything between calls. The held-out pair set costs
@@ -140,6 +167,23 @@ def _window_rows(ds, n_pairs, lo, hi):
     return rows
 
 
+def _tail_rows(ds, n_pairs, lo_from_end, hi_from_end):
+    """[(row, pair_index)] for rows in [end - lo_from_end, end - hi_from_end) of their own episode.
+
+    Counted from the END rather than the start, because that is where the behaviour of interest is and
+    because episode lengths vary (249-261 after truncation to min(T+, T-)); an absolute frame index
+    would land in a different phase in different demos. `hi_from_end` keeps the whole `horizon`-length
+    action window inside the episode, so nothing scored here is copy-padding.
+    """
+    start, end = ds.episode_data_index["from"], ds.episode_data_index["to"]
+    rows = []
+    for i in range(min(n_pairs, len(start))):
+        a, b = int(start[i]), int(end[i])
+        for row in range(max(a, b - lo_from_end), max(a, b - hi_from_end)):
+            rows.append((row, i))
+    return rows
+
+
 def _collate(ds, rows, device):
     """Stack dataset rows into one batch on `device`."""
     items = [ds[r] for r, _ in rows]
@@ -170,6 +214,107 @@ def _shelf_centroids(ds_by_side, manifest, n_pairs, lo, hi, device):
     missing = [s for s in SHELVES if counts[s] == 0]
     assert not missing, f"no held-out rows for shelf(s) {missing}; widen the eval window"
     return torch.stack([sums[s] / counts[s] for s in SHELVES]), counts
+
+
+@torch.no_grad()
+def _chunk_score(policy, raw_batch, t, eps, use_energy):
+    """(B,) energy or denoising error for one batch of RAW (unnormalized) action chunks.
+
+    Mirrors the two branches of `_pair_logits`, so the margin below is read on exactly the scalar the
+    run was trained on: the energy for ELF, the denoising error for both DPO objectives.
+    """
+    diff = policy.diffusion
+    nb = policy._prepare_batch({k: (v.clone() if torch.is_tensor(v) else v) for k, v in raw_batch.items()})
+    if use_energy:
+        gc = diff._prepare_global_conditioning(nb)
+        x = diff.noise_scheduler.add_noise(nb["action"], eps, t)
+        # .detach(): EBMWrapper.forward re-enables grad internally (it needs dE/dx), so the energy
+        # comes back attached to a graph even under @torch.no_grad.
+        return diff.model(x, t, global_cond=gc, return_energy=True).squeeze(-1).detach()
+    return diff._compute_denoising_sq_error(nb, t, eps, mask=diff._padding_mask(nb)).squeeze(-1).detach()
+
+
+def _release_metrics(policy, ds_by_side, manifest, n_pairs, ev, device, use_energy, methods,
+                     opt_params, names, seed):
+    """Does the policy still open the gripper at the end of the trajectory? See the module docstring.
+
+    BOTH sides, because e1 is never a winner (the order is e3 > e2 > e1) and so appears only as a
+    loser. Read `release_width_demo_e1` before reading anything else about e1: a loser's tail is the
+    TRUNCATION point, not necessarily a release. Pairs are cut to min(T+, T-), and e1 runs 289-300
+    frames against e2's 249-257 and e3's 253-261, so in e?>e1 pairs e1 is cut at ~250-260 while its
+    own release starts at 252-264 -- i.e. mostly before it opens at all. Where that has happened
+    `release_width_demo_e1` sits near the holding width (~0.019 m) instead of ~0.084 m, which makes
+    `release_rate_e1` a question about a mid-lower observation rather than about letting go. That is
+    worth measuring -- it says whether the policy opens on a top-shelf terminal observation at all --
+    but it is NOT the same question as e2/e3, and the per-shelf demo width is what tells them apart.
+    """
+    lo = int(ev.get("release_lo_from_end", 35))
+    hi = int(ev.get("release_hi_from_end", 14))
+    half = int(ev.get("n_release", 128)) // 2
+    batches, shelf_list = [], []
+    for side, ds in ds_by_side.items():
+        rows = _tail_rows(ds, n_pairs, lo, hi)
+        # Stride, do NOT truncate. _tail_rows emits all of pair 0's rows, then all of pair 1's, so
+        # rows[:half] would draw the whole budget from the first two or three pairs and the per-shelf
+        # breakdown would silently report only whichever shelves those happen to carry. A uniform
+        # stride spans every pair and stays deterministic across checkpoints.
+        rows = rows[:: max(1, len(rows) // half)][:half] if rows else rows
+        if not rows:
+            continue
+        batches.append(_collate(ds, rows, device))
+        shelf_list += [_shelf_of(manifest, i, side) if manifest else None for _, i in rows]
+    if not batches:
+        return {}
+    batch = {key: torch.cat([b[key] for b in batches]) for key in batches[0]}
+    shelves = np.array(shelf_list) if manifest else None
+    w = N_JOINTS   # the gripper-width channel; joints are 0..6 and are chunk-relative, width is absolute
+
+    def _by_shelf(prefix, values):
+        """Write `prefix` over all rows, and `prefix_e1/e2/e3` over each shelf's rows."""
+        out[prefix] = float(values.mean())
+        if shelves is None:
+            return
+        for s in SHELVES:
+            sel = shelves == s
+            if sel.any():
+                stem, _, suffix = prefix.partition("/")
+                key = f"{stem}_{s}" + (f"/{suffix}" if suffix else "")
+                out[key] = float(values[torch.from_numpy(sel).to(values.device)].mean())
+
+    out = {"release_rows": len(shelf_list)}
+    if shelves is not None:
+        for s in SHELVES:
+            out[f"release_rows_{s}"] = int((shelves == s).sum())
+    # The target the other numbers are read against, per shelf -- and the e1 truncation tell.
+    _by_shelf("release_width_demo", batch["action"][..., w].amax(dim=-1))
+
+    # ---- behaviour: sample a plan here and read its width channel
+    torch.manual_seed(seed)
+    obs = {k: v for k, v in batch.items() if k.startswith("observation")}
+    samples = policy.run_inference(obs, methods=methods, opt_params=opt_params)
+    for name, actions in zip(names, samples, strict=False):
+        plan_open = actions[..., w].amax(dim=-1).detach()
+        _by_shelf(f"release_width_max/{name}", plan_open)
+        # OPEN_ABOVE_M is the threshold the robot's own hysteresis opens on, so this is "would the
+        # gripper actually let go". Checked as a plain crossing rather than through
+        # execution.hysteresis_events, which starts from the OPEN state; here the gripper is closed.
+        _by_shelf(f"release_rate/{name}", (plan_open > OPEN_ABOVE_M).float())
+
+    # ---- energy: the demonstrated release against "sits there", same obs / timestep / noise
+    gen = torch.Generator(device="cpu").manual_seed(seed)
+    t = torch.randint(0, policy.diffusion.noise_scheduler.config.num_train_timesteps,
+                      (batch["action"].shape[0],), generator=gen).to(device)
+    eps = torch.randn(batch["action"].shape, generator=gen).to(device)
+    held = {k: v for k, v in batch.items()}
+    a_held = batch["action"].clone()
+    a_held[..., w] = a_held[..., :1, w]        # hold the first step's width for the whole chunk
+    held["action"] = a_held
+    real_score = _chunk_score(policy, batch, t, eps, use_energy)
+    held_score = _chunk_score(policy, held, t, eps, use_energy)
+    margin = (held_score - real_score).float()
+    _by_shelf("release_margin", margin)
+    _by_shelf("release_margin_frac_positive", (margin > 0).float())
+    return out
 
 
 def eval_real_robot(policy, cfg, seed=None):
@@ -247,6 +392,10 @@ def eval_real_robot(policy, cfg, seed=None):
     # DDIM for FKPD -- a cross-method comparison of two different samplers, which looks like a
     # result and is not. Compare arms on `.../ddim`, which both report; read `.../ired_0` as ELF's
     # own sampler of interest against ELF's ddim.
+
+    # ---- does it still let go? Both sides, so all three shelves are covered: e1 is never a winner.
+    agg.update(_release_metrics(policy, ds_by_side, manifest, n_pairs, ev, device, use_energy,
+                                methods, opt_params, names, seed))
 
     # ---- pre-branch guardrail: frames the preference says nothing about
     pre_rows = _window_rows(ds["pos"], n_pairs, 0, int(ev.get("pre_branch_end", 150)))

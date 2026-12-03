@@ -1,0 +1,16 @@
+# @package _global_
+defaults:
+- /policy/real_robot/pref/run_elf_mid
+- _self_
+policy:
+  energy_beta: 0.01
+  finetune_loss_weight: 2
+training:
+  train_only_FiLM: true
+  pref_offset_mode: end
+wandb:
+  enable: true
+  project: real-robot-pref
+hydra:
+  job:
+    name: elf_best_off${training.pref_offset_mode}_${now:%H.%M.%S}
