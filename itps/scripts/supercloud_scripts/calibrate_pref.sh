@@ -53,9 +53,17 @@ ARGS="--elf-ckpt $ELF --dp-ckpt $DP \
       --neg $PAIRS/cup_pref_train_losers.hdf5 \
       --batch-sizes 4 8 16 32"
 
+OUT=$PAIRS/calibration.json
+
 echo "--- calibration (STAGE=${STAGE:-full})"
 if [ "${STAGE:-full}" = "fast" ]; then
-    python scripts/real_robot/calibrate_pref.py $ARGS --skip-grad-ratio
+    python scripts/real_robot/calibrate_pref.py $ARGS --skip-grad-ratio --out $OUT
 else
-    python scripts/real_robot/calibrate_pref.py $ARGS --base $BASE
+    python scripts/real_robot/calibrate_pref.py $ARGS --base $BASE --out $OUT
 fi
+
+# The job log interleaves tqdm carriage returns with every rank's stdout and is near-unreadable.
+# Everything that matters is in this file, written incrementally, so a crash still leaves whatever
+# completed. Read it with:  cat itps/data/real_robot/pairs/calibration.json
+echo "======== $OUT ========"
+cat $OUT

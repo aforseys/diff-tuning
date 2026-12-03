@@ -27,7 +27,7 @@ Run on a machine that has the checkpoints. Example:
     --neg data/real_robot/pairs/cup_pref_train_losers.hdf5 \
     --base data/real_robot/cup_cmd_demos/cup_multi_shelf_cmd.hdf5 data/real_robot/cup_cmd_demos/cup_shifted_middle_cmd.hdf5
 """
-import argparse, time
+import argparse, json, time
 from pathlib import Path
 
 import torch
@@ -57,7 +57,8 @@ def build(ckpt, pos, neg, base, device, k, stride, n_queries):
     print(f"    datasets loaded in {time.perf_counter()-t0:.0f}s")
     policy = make_policy(hydra_cfg=cfg, pretrained_policy_name_or_path=str(ckpt))
     policy.to(device)
-    policy.eval()                      # center crop: deterministic conditioning, as at inference
+    policy.eval()                      # center crop: deterministic conditioning, as at inference.
+                                       # main() flips to train() before anything that needs grads.
     pairs = PreferencePairDataset(ds["pos"], ds["neg"], n_queries=n_queries,
                                   n_chunks=k, chunk_stride=stride, random_offset=True)
     return cfg, policy, pairs, ds.get("base")
@@ -113,7 +114,16 @@ def main():
     ap.add_argument("--batch-sizes", type=int, nargs="+", default=[4, 8, 16])
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--seed", type=int, default=0)
+    # Supercloud's job log interleaves tqdm carriage returns with every rank's stdout and is close
+    # to unreadable. Everything printed below is also written here, as one small JSON per method.
+    ap.add_argument("--out", default="data/real_robot/pairs/calibration.json")
     args = ap.parse_args()
+    out_path = Path(args.out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    results = {}
+
+    def save():
+        out_path.write_text(json.dumps(results, indent=2))
 
     torch.manual_seed(args.seed)
     dev = torch.device(args.device)
@@ -141,6 +151,20 @@ def main():
         med = d.abs().median().item()
         scale = 2.0 / max(med, 1e-12)
         name = "beta0" if energy else "rho0"
+        key = "elf" if energy else "fkpd"
+        results[key] = {
+            "checkpoint": str(ckpt),
+            "n_pairs": len(pairs), "k": args.k, "horizon": cfg.policy.horizon,
+            "energy_mode": cfg.policy.get("energy_mode"),
+            "median_abs_delta": med, "mean_delta": d.mean().item(),
+            "frac_correctly_ordered": (d > 0).float().mean().item(),
+            name: scale,
+            "saturation": {str(mult): {"median_abs_z": (scale * mult * d).abs().median().item(),
+                                       "frac_gt_6": ((scale * mult * d).abs() > 6).float().mean().item()}
+                           for mult in (0.25, 1.0, 4.0)},
+            "batch": {},
+        }
+        save()
         print(f"    S- - S+ : median|.| {med:.6g}   mean {d.mean():+.6g}   "
               f"frac correctly ordered {(d > 0).float().mean():.2f}")
         print(f"    {name} = 2 / median|.| = {scale:.6g}      (maze rho = 500)")
@@ -148,6 +172,14 @@ def main():
             z = (scale * m) * d
             print(f"      x{m:<5g} -> median|z| {z.abs().median():5.2f}   "
                   f"saturated(|z|>6) {(z.abs() > 6).float().mean():.2f}")
+
+        # Everything below is a step-0 TRAINING quantity, so measure it in train mode.
+        # Required, not cosmetic: EBMWrapper takes eps_hat with `create_graph=self.training`, so in
+        # eval mode the anchor's denoising error is detached from the parameters and
+        # torch.autograd.grad raises "element 0 of tensors does not require grad". Train mode also
+        # means random crop, exactly as training does. The beta0/rho0 block above deliberately
+        # stayed in eval: that one wants deterministic conditioning.
+        policy.train()
 
         # ---- preference vs anchor gradient ratio
         if base is None:
@@ -173,6 +205,9 @@ def main():
             knob = "w0" if energy else "mu0"
             print(f"    |grad pref| {n_pref:.4g}   |grad anchor| {n_anc:.4g}   "
                 f"{knob} = anchor/pref = {n_anc / max(n_pref, 1e-12):.4g}")
+            results[key].update({"grad_norm_pref": n_pref, "grad_norm_anchor": n_anc,
+                                 knob: n_anc / max(n_pref, 1e-12)})
+            save()
 
         # ---- batch ceiling and s/step
         print(f"    {'B':>4} {'pairs*K':>8} {'peak GB':>9} {'s/step':>8}   2000 steps")
@@ -193,12 +228,19 @@ def main():
                 dt = (time.perf_counter() - t0) / 2
                 gb = torch.cuda.max_memory_allocated() / 2**30
                 print(f"    {B:>4} {B*args.k:>8} {gb:>9.2f} {dt:>8.3f}   {dt*2000/3600:.1f} h")
+                results[key]["batch"][str(B)] = {"peak_gb": gb, "s_per_step": dt}
+                save()
             except torch.cuda.OutOfMemoryError:
                 print(f"    {B:>4} {B*args.k:>8}      OOM")
+                results[key]["batch"][str(B)] = "OOM"
+                save()
                 torch.cuda.empty_cache()
                 break
         del policy
         torch.cuda.empty_cache()
+
+    print(f"\n=== wrote {out_path}\n")
+    print(json.dumps(results, indent=2))
 
 
 if __name__ == "__main__":
