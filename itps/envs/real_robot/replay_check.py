@@ -18,6 +18,7 @@ Pass: errors comparable to (below) the spread, gripper timing within ~1-2 frames
 Outputs go to <hdf5 dir>/replay_check/<run name>/ (report.txt, errors.npz, traces_demo<k>.png).
 """
 import argparse
+import json
 import os
 import sys
 
@@ -26,7 +27,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from execution import DEFAULT_EXEC_STEPS, N_JOINTS, hysteresis_events  # noqa: E402
-from policy_runner import PolicyRunner  # noqa: E402
+from policy_runner import DEFAULT_OPT_PARAMS, METHODS, PolicyRunner  # noqa: E402
 
 
 def load_hdf5_episodes(path, cameras):
@@ -88,12 +89,21 @@ def main():
     parser.add_argument("--plot_demo", type=int, default=0)
     parser.add_argument("--device", default=None)
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--method", default="ddim", choices=METHODS,
+                        help="sampler: 'ddim' (any policy) or 'ired' (ebm_diffusion only); see policy_runner")
+    parser.add_argument("--opt_params", default=None,
+                        help="JSON for ONE IRED variant, e.g. '" + json.dumps(DEFAULT_OPT_PARAMS) + "'. Ignored "
+                             "by --method ddim; default is the checkpoint's own eval.opt_params.")
     parser.add_argument("--out", default=None)
     args = parser.parse_args()
 
-    runner = PolicyRunner(args.pretrained_model_dir, device=args.device, seed=args.seed)
+    runner = PolicyRunner(args.pretrained_model_dir, device=args.device, seed=args.seed, method=args.method,
+                          opt_params=json.loads(args.opt_params) if args.opt_params else None)
     n = runner.n_action_steps
-    out_dir = args.out or os.path.join(os.path.dirname(os.path.abspath(args.hdf5)), "replay_check", runner.name)
+    # The sampler goes in the folder name, so ddim and ired on the SAME checkpoint do not overwrite each
+    # other's report. ddim is unsuffixed, keeping every existing replay_check path as it was.
+    out_name = runner.name if runner.method == "ddim" else f"{runner.name}_{runner.method}"
+    out_dir = args.out or os.path.join(os.path.dirname(os.path.abspath(args.hdf5)), "replay_check", out_name)
     os.makedirs(out_dir, exist_ok=True)
     episodes, phase_names = load_hdf5_episodes(args.hdf5, runner.cameras)
     lines = []
@@ -102,8 +112,9 @@ def main():
         print(s)
         lines.append(s)
 
-    report(f"{runner.name} ({runner.policy_type}) on {runner.device}; {len(episodes)} demos from {args.hdf5}; "
-           f"stride {args.stride}, exec_steps {args.exec_steps}")
+    report(f"{runner.name} ({runner.policy_type}, {runner.method}"
+           f"{'' if runner.opt_params is None else ' ' + json.dumps(runner.opt_params)}) on {runner.device}; "
+           f"{len(episodes)} demos from {args.hdf5}; stride {args.stride}, exec_steps {args.exec_steps}")
 
     # ── predictions ─────────────────────────────────────────────────────────
     all_preds, latencies = [], []

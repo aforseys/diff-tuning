@@ -6,6 +6,7 @@ ebm_visual took 64-68 ms per plan against 48 ms alone; it lost the GIL to the lo
 image processing. Its plans then arrived ~145 ms after their observation, too late for exec_steps 7.
 
     runner = PolicyProcess(".../pretrained_model")      # starts the process, loads the model there, waits
+    runner = PolicyProcess(".../pretrained_model", method="ired")   # energy sampling; see policy_runner
     runner.reset(); runner.push(images, state, t); targets, times, latency_s = runner.infer()
     runner.close()                                     # also at exit
 
@@ -29,14 +30,15 @@ import numpy as np
 STARTUP_TIMEOUT_S = 180.0      # loading a checkpoint onto the GPU
 INFER_TIMEOUT_S = 10.0         # a plan takes < 0.1 s; this only catches a dead or hung child
 SPEC_ATTRS = ("name", "policy_type", "fps", "n_obs_steps", "n_action_steps", "image_keys", "cameras", "image_hw",
-              "state_dim")
+              "state_dim", "method", "opt_params")
 
 
-def _child(conn_in, conn_out, pretrained_model_dir, device, seed):
+def _child(conn_in, conn_out, pretrained_model_dir, device, seed, method, opt_params):
     try:
         from itps.envs.real_robot.policy_runner import PolicyRunner
 
-        runner = PolicyRunner(pretrained_model_dir, device=device, seed=seed)
+        runner = PolicyRunner(pretrained_model_dir, device=device, seed=seed, method=method,
+                              opt_params=opt_params)
         spec = {k: getattr(runner, k) for k in SPEC_ATTRS}
         spec["device"] = str(runner.device)
         conn_out.send(("ready", spec))
@@ -81,13 +83,14 @@ def _child(conn_in, conn_out, pretrained_model_dir, device, seed):
 class PolicyProcess:
     """PolicyRunner's interface, the model in a child process (spawned: CUDA can't be forked)."""
 
-    def __init__(self, pretrained_model_dir, device=None, seed=None):
+    def __init__(self, pretrained_model_dir, device=None, seed=None, method="ddim", opt_params=None):
         ctx = mp.get_context("spawn")
         self._to_child, child_in = ctx.Pipe(duplex=False)[::-1]     # (send end, receive end) -> child reads child_in
         child_out_recv, self._from_child_send = ctx.Pipe(duplex=False)
         self._from_child = child_out_recv
         self._process = ctx.Process(target=_child, name="policy-inference", daemon=True,
-                                    args=(child_in, self._from_child_send, str(pretrained_model_dir), device, seed))
+                                    args=(child_in, self._from_child_send, str(pretrained_model_dir), device, seed,
+                                          method, opt_params))
         self._process.start()
         child_in.close()                     # the child's ends: only the child keeps them open
         self._from_child_send.close()
@@ -157,13 +160,16 @@ class PolicyProcess:
 INFERENCE_MODES = ("process", "thread")
 
 
-def start_policy(pretrained_model_dir, device=None, seed=None, mode="process"):
+def start_policy(pretrained_model_dir, device=None, seed=None, mode="process", method="ddim", opt_params=None):
     """The rollout's policy: a PolicyProcess ("process", the default) or an in-process PolicyRunner ("thread":
-    run_episode calls infer() on a background thread, as before 2026-11-22)."""
+    run_episode calls infer() on a background thread, as before 2026-11-22).
+
+    `method` / `opt_params` pick the sampler; see policy_runner. Either way the resulting object carries
+    `.method` and `.opt_params`, so a rollout can record which sampler produced its plans."""
     if mode == "process":
-        return PolicyProcess(pretrained_model_dir, device=device, seed=seed)
+        return PolicyProcess(pretrained_model_dir, device=device, seed=seed, method=method, opt_params=opt_params)
     if mode == "thread":
         from itps.envs.real_robot.policy_runner import PolicyRunner
 
-        return PolicyRunner(pretrained_model_dir, device=device, seed=seed)
+        return PolicyRunner(pretrained_model_dir, device=device, seed=seed, method=method, opt_params=opt_params)
     raise ValueError(f"inference mode must be one of {INFERENCE_MODES}, not {mode!r}")

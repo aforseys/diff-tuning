@@ -2,6 +2,8 @@
 
     python -m pytest itps/envs/real_robot/test_rollout.py -q
 PolicyRunner tests use $ROLLOUT_CKPT (a pretrained_model dir) and are skipped when it isn't there.
+The IRED tests additionally need that checkpoint to be an ebm_diffusion one (a plain diffusion policy has
+no energy to descend) and skip otherwise, so point $ROLLOUT_CKPT at an EBM to cover them.
 """
 import os
 import sys
@@ -281,3 +283,90 @@ def test_process_validates_in_the_caller_and_uses_the_latest_push(process_runner
     assert np.allclose(times, 1.1 + np.arange(1, 9) / 10)      # the plan is from the observation pushed last
     r.push(imgs, np.zeros(8), 1.2)
     assert np.allclose(r.infer()[1], 1.2 + np.arange(1, 9) / 10)
+
+
+# ── IRED sampling ───────────────────────────────────────────────────────────────────────────────────
+# `method` picks the sampler at load: "ddim" (the noise scheduler, any policy) or "ired" (gradient
+# descent on the energy, ebm_diffusion only). The default is "ddim", so every test above covers the
+# path the rollout took before this existed.
+
+def test_resolve_opt_params_reads_the_checkpoint_then_falls_back():
+    """Pure config logic: no checkpoint needed."""
+    from omegaconf import OmegaConf
+
+    from policy_runner import DEFAULT_OPT_PARAMS, resolve_opt_params
+
+    one = {"n_opt": 1, "t_subset": 5, "denoise": True}
+    # No eval block (the pretrain/distill configs) or an empty list (plain diffusion) -> the default.
+    assert resolve_opt_params(OmegaConf.create({})) == DEFAULT_OPT_PARAMS
+    assert resolve_opt_params(OmegaConf.create({"eval": {"opt_params": []}})) == DEFAULT_OPT_PARAMS
+    # Exactly one variant (the pref sweep checkpoints) -> roll out with the settings it was selected under.
+    cfg = OmegaConf.create({"eval": {"opt_params": [one]}})
+    assert resolve_opt_params(cfg) == one and isinstance(resolve_opt_params(cfg), dict)
+    # An explicit argument always wins.
+    other = {"n_opt": 2, "t_subset": None, "denoise": False}
+    assert resolve_opt_params(cfg, other) == other
+    # Several variants is ambiguous for a rollout, which plans once per tick: refuse rather than guess.
+    with pytest.raises(ValueError, match="2 IRED variants"):
+        resolve_opt_params(OmegaConf.create({"eval": {"opt_params": [one, other]}}))
+    with pytest.raises(ValueError, match="missing"):
+        resolve_opt_params(cfg, {"n_opt": 1})
+
+
+def test_runner_rejects_an_unknown_method(runner):
+    from policy_runner import PolicyRunner
+
+    with pytest.raises(ValueError, match="method must be one of"):
+        PolicyRunner(CKPT, seed=0, method="langevin")
+
+
+@pytest.fixture(scope="module")
+def ired_runner(runner):
+    """An IRED runner on the same checkpoint, or a skip when that checkpoint has no energy."""
+    from policy_runner import PolicyRunner
+
+    if runner.policy_type != "ebm_diffusion":
+        # The guard has to fire at LOAD, not on the first infer() with the arm already moving.
+        with pytest.raises(ValueError, match="needs an energy-based policy"):
+            PolicyRunner(CKPT, seed=0, method="ired")
+        pytest.skip(f"{CKPT} is {runner.policy_type}, not ebm_diffusion")
+    return PolicyRunner(CKPT, seed=0, method="ired")
+
+
+def test_ired_runner_plans_the_same_shape_as_ddim(ired_runner, runner):
+    assert ired_runner.method == "ired"
+    assert set(ired_runner.opt_params) >= {"n_opt", "t_subset", "denoise"}
+    assert runner.opt_params is None                      # the DDIM path carries none
+    state = np.concatenate([np.linspace(-1, 1, 7), [0.084]])
+    for r in (ired_runner, runner):
+        r.reset()
+        r.push(images(r, 7), state, 2.0)
+    ired_targets, ired_times, latency = ired_runner.infer()
+    ddim_targets, ddim_times, _ = runner.infer()
+    assert ired_targets.shape == ddim_targets.shape and latency > 0
+    assert np.all(np.isfinite(ired_targets))
+    assert np.allclose(ired_times, ddim_times)             # same timing contract, different sampler
+    assert not np.allclose(ired_targets, ddim_targets)     # ... and it really is a different one
+
+
+def test_process_carries_the_method_across_the_pipe(ired_runner):
+    """The child builds the runner, so method/opt_params have to survive the spawn -- and they are in
+    SPEC_ATTRS, so the parent can record which sampler produced a rollout's plans.
+
+    The local side is built HERE rather than taken from the fixture, exactly as
+    test_process_matches_the_in_process_runner does: seeding is global and happens in __init__, so a
+    runner that has already planned has an advanced RNG state and would not match a freshly spawned
+    child. A fresh PolicyRunner(seed=0) resets it, which is what makes the two comparable at all."""
+    from policy_process import PolicyProcess
+    from policy_runner import PolicyRunner
+
+    p = PolicyProcess(CKPT, seed=0, method="ired", opt_params=ired_runner.opt_params)
+    try:
+        assert p.method == "ired" and p.opt_params == ired_runner.opt_params
+        local = PolicyRunner(CKPT, seed=0, method="ired", opt_params=ired_runner.opt_params)
+        state = np.r_[np.linspace(-1, 1, 7), 0.084]
+        p.reset(); local.reset()
+        p.push(images(local, 3), state, 0.0); local.push(images(local, 3), state, 0.0)
+        assert np.allclose(p.infer()[0], local.infer()[0], atol=1e-4)
+    finally:
+        p.close()
