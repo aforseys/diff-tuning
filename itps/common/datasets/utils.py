@@ -747,7 +747,21 @@ class PreferencePairDataset(torch.utils.data.Dataset):
         # if random_offset, else 0). "end" pins s = max_offset so the window ends on the episode's
         # last row; "alternate" picks 0 or max_offset per item, so half the comparisons include the
         # end of the trajectory and half the start.
-        assert offset_mode in (None, "start", "end", "alternate"), f"bad offset_mode {offset_mode!r}"
+        #
+        # "past_end" draws s uniformly from [max_offset, max_offset + chunk_stride - 1], the ONLY
+        # mode whose chunk start rows reach the final `chunk_stride` rows of the episode. Every other
+        # mode caps the last chunk's row at `L - chunk_stride` (see max_offsets below), because
+        # max_offset is defined as the largest s that keeps all K chunks fully in-episode. A behaviour
+        # that happens in the last few frames -- the cup release -- therefore only ever lands in a
+        # chunk's LATE steps, which is exactly the half of the horizon `n_action_steps` discards at
+        # execution. Here it lands in the EARLY steps instead. The windows past the end are padded by
+        # load_previous_and_future_frames, which takes the nearest in-episode frame, so the pad
+        # repeats the episode's LAST frame (gripper open) rather than zeros, and flags it in
+        # `<key>_is_pad`. At the extreme (s = max_offset + chunk_stride - 1) the last chunk's row is
+        # exactly L - 1 and only 2 of its horizon steps are real, which is why s is sampled across the
+        # range rather than pinned to it.
+        assert offset_mode in (None, "start", "end", "alternate", "past_end"), \
+            f"bad offset_mode {offset_mode!r}"
         self.offset_mode = offset_mode
         self._chunked = self.n_chunks > 1 or self.random_offset or offset_mode is not None
 
@@ -807,6 +821,10 @@ class PreferencePairDataset(torch.utils.data.Dataset):
         max_off = self.max_offsets[idx]
         if self.offset_mode == "end":
             s = max_off
+        elif self.offset_mode == "past_end":
+            # [max_off, max_off + chunk_stride - 1]. The upper end puts the last chunk's row at
+            # exactly L - 1, so no row ever crosses into the next episode.
+            s = max_off + int(torch.randint(0, self.chunk_stride, (1,)).item())
         elif self.offset_mode == "alternate":
             s = max_off if int(torch.randint(0, 2, (1,)).item()) else 0
         elif self.offset_mode == "start":

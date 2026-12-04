@@ -287,14 +287,28 @@ def _release_metrics(policy, ds_by_side, manifest, n_pairs, ev, device, use_ener
             out[f"release_rows_{s}"] = int((shelves == s).sum())
     # The target the other numbers are read against, per shelf -- and the e1 truncation tell.
     _by_shelf("release_width_demo", batch["action"][..., w].amax(dim=-1))
+    # ...and the SAME demo chunk restricted to the steps the robot actually commands.
+    # run_inference returns actions[:, n_obs_steps - 1 : n_obs_steps - 1 + n_action_steps]
+    # (modeling_diffusion.generate_actions), i.e. 8 of the 16 horizon steps, so a plan's width can
+    # only be read against the demo's width over those same steps. Comparing it to the full-16 max
+    # above is apples to oranges: the release sits at the END of the chunk, which execution discards.
+    # That is the whole point of pref_offset_mode=past_end -- move the release into THIS window.
+    _exec = slice(policy.config.n_obs_steps - 1,
+                  policy.config.n_obs_steps - 1 + policy.config.n_action_steps)
+    _by_shelf("release_width_demo_exec", batch["action"][:, _exec, w].amax(dim=-1))
 
     # ---- behaviour: sample a plan here and read its width channel
     torch.manual_seed(seed)
     obs = {k: v for k, v in batch.items() if k.startswith("observation")}
-    samples = policy.run_inference(obs, methods=methods, opt_params=opt_params)
-    for name, actions in zip(names, samples, strict=False):
+    samples, full = policy.run_inference(obs, methods=methods, opt_params=opt_params,
+                                         return_full=True)
+    for name, actions, traj in zip(names, samples, full, strict=False):
         plan_open = actions[..., w].amax(dim=-1).detach()
+        # Executed window (compare with release_width_demo_exec).
         _by_shelf(f"release_width_max/{name}", plan_open)
+        # Whole horizon (compare with release_width_demo). A gap between the two says the policy
+        # plans the opening but plans it too late for n_action_steps to reach.
+        _by_shelf(f"release_width_full/{name}", traj[..., w].amax(dim=-1).detach())
         # OPEN_ABOVE_M is the threshold the robot's own hysteresis opens on, so this is "would the
         # gripper actually let go". Checked as a plain crossing rather than through
         # execution.hysteresis_events, which starts from the OPEN state; here the gripper is closed.

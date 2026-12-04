@@ -1,0 +1,46 @@
+# @package _global_
+# FKPD, BEST SWEEP CELL, pref_offset_mode: past_end. 1 run.
+#
+# Same cell as offset/fkpd.yaml -- rho 250, mu 0.05, train_only_FiLM true --
+# and the same 15 x 16 chunking. The only difference from the `end` run is the offset mode.
+#
+# WHY past_end AND NOT end: `end` pins s = max_offset, and max_offset is DEFINED as the largest s
+# that keeps all K chunks fully inside the episode. So `end`'s last chunk starts at row L - 16 and
+# no chunk start ever lands in the final 16 rows. The cup release happens in those rows, which means
+# it could only ever appear in a chunk's LATE horizon steps -- and `n_action_steps: 8` discards the
+# late half at execution. Hence the robot behaviour: the plan opens the gripper past 0.8 s, the
+# controller replans every 7 ticks, and the opening is never commanded.
+#
+# past_end draws s from [max_offset, max_offset + chunk_stride - 1], so chunk starts reach row L - 1
+# and the release lands in the chunk's EARLY steps -- the half that actually executes. Rows past the
+# episode end are padded with its LAST frame (gripper open), not zeros, and flagged in `<key>_is_pad`.
+#
+# Expand with:
+#   python scripts/generate_configs.py \
+#       --config configs/policy/real_robot/pref/pastend/fkpd.yaml \
+#       --out_dir configs/policy/real_robot/pref/pastend/fkpd/
+defaults:
+  - /policy/real_robot/pref/run_fkpd_mid
+  - _self_
+
+policy:
+  dpo_params:
+    rho: 250
+    mu: 0.05
+    b: 0
+
+training:
+  train_only_FiLM: true
+  save_freq: 100            # every eval step, so a checkpoint exists wherever release_* peaks
+
+sweep:
+  training:
+    pref_offset_mode: ['past_end']
+
+wandb:
+  enable: true
+  project: "real-robot-pref"
+
+hydra:
+  job:
+    name: fkpd_best_off${training.pref_offset_mode}_${now:%H.%M.%S}
